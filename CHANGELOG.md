@@ -8,6 +8,16 @@ behavior you'll notice, and anything you need to do when upgrading. It is not a
 commit log — internal refactors and engineering changes that don't surface in
 deployment or use are deliberately omitted.
 
+## 2.1.3
+
+### Security
+
+- **Denial-of-service vulnerability fixed in the `broch-caddy` deploy image.** A HIGH-severity flaw in a bundled compression library, which crafted input could use to exhaust resources, is patched.
+
+### Deploy impact
+
+- Pull the `broch-caddy` 2.1.3 image to receive the fix. There is no `broch-caddy` 2.1.2 image, so a deployment pinned to that tag must move to 2.1.3. No configuration changes are needed.
+
 ## 1.36.0
 
 ### Changed
