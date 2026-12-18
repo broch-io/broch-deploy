@@ -8,8 +8,8 @@
 # DnsAutoRecords=Auto: they drop in a `dynamic_dns { … }` block so Caddy keeps the
 # apex + wildcard A records pointed at the VM's public IP, reusing the SAME DNS
 # provider + credentials as tls.caddy — turning "deploy" into "deploy → sign in"
-# with no hand-created records. DnsAutoRecords=Manual (and Byo-cert mode) leave this
-# file empty and DNS stays your responsibility.
+# with no hand-created records. DnsAutoRecords=Manual leaves this file empty and
+# DNS stays your responsibility.
 #
 # SYNC: keep the two compose copies byte-identical (docker-direct ships both) —
 # enforced by scripts/check-caddy-dns-sync.py. The VM appliances GENERATE their own
@@ -18,30 +18,34 @@
 #
 # To enable it on plain docker-compose, uncomment and adapt the block below.
 #
-# WHERE THE IP COMES FROM — `ip_source simple_http http://broch:8080/internal/public-ip`
+# WHERE THE IP COMES FROM — `ip_source simple_http http://localhost:8080/internal/public-ip`
 # asks broch (this stack's own server) which IP to advertise, rather than guessing.
-# broch is the source of truth: on the VM appliances it is seeded at deploy with the
-# platform-allocated IP; on plain docker-compose it detects this host's PUBLIC (egress)
-# IP; and in either case an admin can override it at runtime in broch (Admin UI). Caddy
-# re-fetches every check_interval and reconciles the records.
+# broch is the source of truth: it answers with BROCH_PUBLIC_IP from .env (the VM
+# appliances set it at deploy to the platform-allocated IP); left empty, as on plain
+# docker-compose, broch detects this host's PUBLIC (egress) IP by asking
+# checkip.amazonaws.com, then api.ipify.org. Caddy re-fetches every check_interval and
+# reconciles the records. broch answers only this fetch: a request from the same machine
+# (Caddy shares broch's network namespace) with no X-Forwarded-For header. Every request
+# Caddy proxies carries one, so no one on the public hostname is answered.
 #
 # ASSUMPTION (detect mode) — nothing sits in front of Caddy (no load balancer / reverse
 # proxy / NAT gateway): the egress IP broch detects is only the address clients should
-# resolve to when Caddy is directly internet-facing. If something fronts Caddy, set the
-# correct address in broch (or leave this file empty and point your DNS at that
-# front-end instead).
+# resolve to when Caddy is directly internet-facing. If something fronts Caddy, set
+# BROCH_PUBLIC_IP in .env to the correct IPv4 address and recreate broch with
+# `docker compose up -d broch` (a restart does not re-read .env), or leave this file
+# empty and point your DNS at that front-end instead.
 #
 #   dynamic_dns {
 #       # Same provider + credential as tls.caddy (Cloudflare shown):
 #       provider cloudflare {env.CLOUDFLARE_API_TOKEN}
 #       # <zone> then the labels to keep pointed here. For broch.example.com in
 #       # zone example.com:  example.com broch *.broch
-#       # If the wildcard host IS your zone apex, use:  example.com @ *
+#       # If the Broch host is its own delegated zone (broch.example.com), use:  broch.example.com @ *
 #       # Route 53 needs the zone with a trailing dot:  example.com. broch *.broch
 #       domains {
 #           example.com broch *.broch
 #       }
-#       ip_source simple_http http://broch:8080/internal/public-ip
+#       ip_source simple_http http://localhost:8080/internal/public-ip
 #       versions ipv4
 #       check_interval 5m
 #   }

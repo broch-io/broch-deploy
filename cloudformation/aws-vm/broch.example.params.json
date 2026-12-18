@@ -9,13 +9,7 @@
   { "ParameterKey": "DatabaseMode", "ParameterValue": "NewServer" },
   { "ParameterKey": "DbSubnetIds", "ParameterValue": "subnet-aaaaaaaa,subnet-bbbbbbbb" },
 
-  { "ParameterKey": "AuthProvider", "ParameterValue": "Auth0" },
-  { "ParameterKey": "AuthClientId", "ParameterValue": "<client-id>" },
-  { "ParameterKey": "AuthClientSecret", "ParameterValue": "<client-secret>" },
-  { "ParameterKey": "AuthAdminRoles", "ParameterValue": "broch_admin" },
-  { "ParameterKey": "AuthDomain", "ParameterValue": "your-tenant.auth0.com" },
-  { "ParameterKey": "AuthAudience", "ParameterValue": "<your-auth0-api-identifier>" },
-
   { "ParameterKey": "VpcId", "ParameterValue": "vpc-0123456789abcdef0" },
-  { "ParameterKey": "InstanceSubnetId", "ParameterValue": "subnet-aaaaaaaa" }
+  { "ParameterKey": "InstanceSubnetId", "ParameterValue": "subnet-aaaaaaaa" },
+  { "ParameterKey": "DataVolumeAz", "ParameterValue": "us-east-1a" }
 ]

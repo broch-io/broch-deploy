@@ -4,7 +4,8 @@ boot is a Caddyfile broch-caddy can actually parse. Cloud-free, token-free.
 
 WHY THIS EXISTS. The appliances don't ship a static dynamic-dns.caddy: in
 `DnsAutoRecords=Auto` mode (the DEFAULT) they GENERATE one at boot with a provider-specific
-`printf` — azure-vm cloud-init `runcmd` (6 arms) and aws-vm render-secrets.sh subshell (3 arms).
+`printf` — azure-vm cloud-init `runcmd` (4 arms) and aws-vm render-secrets.sh subshell (1 arm:
+Route 53 gets native RecordSets there).
 That block is imported by the Caddyfile's GLOBAL OPTIONS block, so a malformed arm (unbalanced
 brace, bad tab/newline, typo'd provider sub-key) means Caddy can't parse global options ->
 Caddy never starts -> dead appliance on first deploy, with no deploy-time error and no CI catch.
@@ -12,10 +13,9 @@ Caddy never starts -> dead appliance on first deploy, with no deploy-time error 
 WHAT ALREADY COVERS WHAT, AND THE GAP:
   - scripts/check-caddy-dns-sync.py (section 6) checks the auto-DNS WIRING (import/mount/module/
     seed-key parity) -- NOT the rendered block's syntax.
-  - The azure/aws deploy DNS smokes prove render+boot end-to-end, but only for ONE provider each
-    (Azure/Cloudflare, AWS/DigitalOcean), and only privately + token-gated. The other arms --
-    Azure AzureDns/AzureDnsServicePrincipal/Route53/GoogleCloudDns/DigitalOcean and AWS Cloudflare/
-    GoogleCloudDns -- render only on a real customer deploy, exercised nowhere in CI.
+  - The azure/aws deploy DNS smokes prove render+boot end-to-end, but only for the providers they
+    run, and only privately + token-gated. The other arms render only on a real customer deploy,
+    exercised nowhere else in CI.
 
 WHAT THIS DOES. For each arm it runs the EXACT `printf` the template runs (extracted from source,
 not re-typed -- one source of truth, like check-caddy-dns-sync.py parses these same files), splices
@@ -41,10 +41,11 @@ REPO = os.environ.get("REPO_ROOT") or os.path.abspath(os.path.join(os.path.dirna
 AZURE = f"{REPO}/bicep/azure-vm/cloud-init.yaml"
 AWS = f"{REPO}/cloudformation/aws-vm/template.yaml"
 MAIN_BICEP = f"{REPO}/bicep/azure-vm/main.bicep"
-IMAGE = os.environ.get("BROCH_CADDY_IMAGE")  # e.g. ghcr.io/broch-io/broch-caddy:latest; unset => static-only
+IMAGE = os.environ.get("BROCH_CADDY_IMAGE")  # e.g. the compose template's ghcr.io/broch-io/broch-caddy:X.Y; unset => static-only
 
-# Representative render inputs -- the apex case (no share subdomain): the "wildcard host IS the zone
-# apex" default. The three %s in the shared TAIL are zone, apex label, wildcard label, in that order.
+# Representative render inputs: the labels @ and * (the Broch host is the write zone itself, a
+# delegated zone); the zone name is only a sample string. The three %s in the shared TAIL are zone,
+# host label, wildcard label, in that order.
 ZONE, APEX, STAR = "example.com", "@", "*"
 
 # Each `<Label>) printf "<fmt>" "$zone" "$apex" "$star"` arm. The fmt embeds $TAIL/$tail (the shared
@@ -60,21 +61,18 @@ ARM_RE = re.compile(
 TAIL_RE = re.compile(r"(?m)^\s*(?:TAIL|tail)='(?P<tail>[^']*)'\s*$")
 
 # provider Label -> (caddy libdns plugin, {credential env keys the block MUST reference}). Mirrors
-# scripts/check-caddy-dns-sync.py CATALOG / *_EXPECT (keep in step). GOOGLE_APPLICATION_CREDENTIALS
-# is a file path fed via GCP_PROJECT's sibling env, not referenced inside the block, so it's absent.
+# scripts/check-caddy-dns-sync.py CATALOG / *_EXPECT (keep in step).
 RENDER_EXPECT = {
     "Cloudflare":               ("cloudflare",     {"CLOUDFLARE_API_TOKEN"}),
     "AzureDns":                 ("azure",          {"AZURE_DNS_SUBSCRIPTION_ID", "AZURE_DNS_RESOURCE_GROUP"}),
     "AzureDnsServicePrincipal": ("azure",          {"AZURE_DNS_SUBSCRIPTION_ID", "AZURE_DNS_RESOURCE_GROUP",
                                                     "AZURE_DNS_TENANT_ID", "AZURE_DNS_CLIENT_ID", "AZURE_DNS_CLIENT_SECRET"}),
     "Route53":                  ("route53",        {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}),
-    "GoogleCloudDns":           ("googleclouddns", {"GCP_PROJECT"}),
-    "DigitalOcean":             ("digitalocean",   {"DO_AUTH_TOKEN"}),
 }
 # The arms each template is expected to carry -- a strict count/set match so a refactor that drops or
 # renames an arm (silently rendering it uncovered) FAILS the guard instead of shrinking coverage.
-AZURE_ARMS = {"Cloudflare", "AzureDns", "AzureDnsServicePrincipal", "Route53", "GoogleCloudDns", "DigitalOcean"}
-AWS_ARMS = {"Cloudflare", "DigitalOcean", "GoogleCloudDns"}
+AZURE_ARMS = {"Cloudflare", "AzureDns", "AzureDnsServicePrincipal", "Route53"}
+AWS_ARMS = {"Cloudflare"}  # Route53 is the only other AWS provider, and it gets native RecordSets
 
 errors, notes = [], []
 
@@ -161,33 +159,46 @@ for plat, path, expected in targets:
         adapt(outdir, f"{plat}-{prov}", wrapper(block))
 
 # --- fail-closed gates: the disabled paths must yield the empty comment stub, not a block -------
-# azure: certMode=Byo forces effectiveDnsAuto=Manual in main.bicep, so the __DNS_AUTO_RECORDS__=Auto
-# render is skipped and the write_files stub (a comment) stays. Assert both the coercion and the stub.
-main_bicep = read(MAIN_BICEP)
-if not re.search(r"effectiveDnsAuto\s*=\s*certMode\s*==\s*'Byo'\s*\?\s*'Manual'", main_bicep):
-    errors.append("bicep/azure-vm/main.bicep: missing the `certMode == 'Byo' ? 'Manual'` coercion "
-                  "(a Byo deploy must fall to Manual so no dynamic_dns block is rendered)")
-AZURE_STUB = "# Automatic A-records disabled (dnsAutoRecords=Manual or Byo-cert). Manage DNS yourself."
-if AZURE_STUB not in read(AZURE):
-    errors.append(f"bicep/azure-vm/cloud-init.yaml: missing the disabled-mode stub `{AZURE_STUB}`")
+# The VMs are managed-only (Caddy always has a DNS credential), so dnsAutoRecords alone decides.
+# azure: main.bicep passes dnsAutoRecords straight into __DNS_AUTO_RECORDS__; with Manual the runcmd
+# render is skipped and the write_files stub (a comment) stays.
+STUB_RE = re.compile(r"# Automatic A-records disabled \([^)\n]*\)\. Manage DNS yourself\.")
 
-# aws: the subshell renders ONLY when Auto AND CertMode!=Byo AND DnsProvider!=Route53 (Route53 gets
-# native RecordSets). Byo/Route53/Manual keep the comment stub printed just above the subshell.
+
+def stub(path, label):
+    """The disabled-mode comment the template writes: exactly one form, comment-only."""
+    found = set(STUB_RE.findall(read(path)))
+    if len(found) != 1:
+        errors.append(f"{label}: expected one disabled-mode stub `# Automatic A-records disabled (...). "
+                      f"Manage DNS yourself.`, found {sorted(found) or 'none'}")
+        return None
+    text = found.pop()
+    if "Byo" in text:
+        errors.append(f"{label}: the disabled-mode stub still names the removed Byo certificate mode: `{text}`")
+    return text
+
+
+main_bicep = read(MAIN_BICEP)
+if not re.search(r"\[\s*'__DNS_AUTO_RECORDS__'\s*,\s*dnsAutoRecords\s*\]", main_bicep):
+    errors.append("bicep/azure-vm/main.bicep: __DNS_AUTO_RECORDS__ must be fed from dnsAutoRecords "
+                  "(Manual must skip the render and keep the stub)")
+AZURE_STUB = stub(AZURE, "bicep/azure-vm/cloud-init.yaml")
+
+# aws: the subshell renders ONLY when Auto AND DnsProvider!=Route53 (Route53 gets native RecordSets).
+# Route53/Manual keep the comment stub printed just above the subshell.
 aws = read(AWS)
 if not re.search(r'\[\s*"\$\{DnsAutoRecords\}"\s*=\s*"Auto"\s*\]\s*&&\s*'
-                 r'\[\s*"\$\{CertMode\}"\s*!=\s*"Byo"\s*\]\s*&&\s*'
                  r'\[\s*"\$\{DnsProvider\}"\s*!=\s*"Route53"\s*\]', aws):
     errors.append("cloudformation/aws-vm/template.yaml: the auto-DNS render is not gated on "
-                  "Auto && CertMode!=Byo && DnsProvider!=Route53 (fail-closed gate changed)")
-AWS_STUB = "# Automatic A-records disabled (DnsAutoRecords=Manual/Byo, or Route53 native records). Manage DNS yourself."
-if AWS_STUB not in aws:
-    errors.append(f"cloudformation/aws-vm/template.yaml: missing the disabled-mode stub `{AWS_STUB}`")
+                  "Auto && DnsProvider!=Route53 (fail-closed gate changed)")
+AWS_STUB = stub(AWS, "cloudformation/aws-vm/template.yaml")
 # Both stubs are comment-only -> the imported global block must still adapt cleanly.
-adapt(outdir, "azure-stub", wrapper(AZURE_STUB + "\n"))
-adapt(outdir, "aws-stub", wrapper(AWS_STUB + "\n"))
+for name, text in (("azure-stub", AZURE_STUB), ("aws-stub", AWS_STUB)):
+    if text:
+        adapt(outdir, name, wrapper(text + "\n"))
 
 if not errors:
-    notes.append(f"{len(AZURE_ARMS)} azure + {len(AWS_ARMS)} aws render arms + 2 disabled stubs cover "
+    notes.append(f"{len(AZURE_ARMS)} azure + {len(AWS_ARMS)} aws render arm(s) + 2 disabled stubs cover "
                  "every DnsAutoRecords path")
 
 # --- report -----------------------------------------------------------------------------------

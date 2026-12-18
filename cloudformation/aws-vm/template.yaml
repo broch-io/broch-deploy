@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Deploy Broch on an EC2 instance with identity provider sign-in. Start with your
+  Deploy Broch on an EC2 instance. Sign-in is set up in the app after the deploy (see the SetupUrl output). Start with your
   domain; leave the master key blank to generate one, and save it after the deploy
   (see the MasterKeySecretArn output). The default options create Route 53 DNS records and an
   Amazon RDS PostgreSQL database. To use other DNS or database options, change
@@ -8,13 +8,14 @@ Description: >-
   every section even when it does not apply; leave unused sections at their
   defaults. The stack completes when Broch is healthy.
 #
-# NOTE: the canonical assets (docker-compose.yml, BOTH Caddyfiles, the four
-# per-provider caddy-tls fragments, and the pinned Amazon RDS CA bundle the
+# NOTE: the canonical assets (both docker-compose.yml files, the managed Caddyfile,
+# the two per-provider caddy-tls fragments, and the pinned Amazon RDS CA bundle the
 # database connection verifies against) are base64-embedded by build.sh — this
-# committed template carries __*_B64__ placeholders for all of them
-# (Auto = ACME DNS-01 Caddyfile, Byo = static-cert Caddyfile; CertMode picks one
-# at deploy, DnsProvider picks the tls fragment at boot). Deploy the built
-# output (dist/template.yaml), never this file directly. See README.md.
+# committed template carries __*_B64__ placeholders for all of them (DnsProvider
+# picks the tls fragment at boot). Certificates are managed only: Caddy issues the
+# Share certificate and, with Developer Access, the *.<Access domain> certificate,
+# both by DNS-01 with the one DNS credential. Deploy the built output
+# (dist/template.yaml), never this file directly. See README.md.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -22,19 +23,15 @@ Metadata:
       - Label: { default: "Start here - domain and encryption" }
         Parameters: [DnsZone, ShareSubdomain, BrochMasterKey]
       - Label: { default: "DNS and HTTPS - choose how they work" }
-        Parameters: [DnsProvider, DnsAutoRecords, CertMode, AcmeEmail]
-      - Label: { default: "Route 53 - fill in if you selected Route 53" }
+        Parameters: [DnsProvider, DnsSubzone, DnsAutoRecords, AcmeEmail]
+      - Label: { default: "Route 53 - fill in if you selected Route 53 (blank with DnsSubzone=Create)" }
         Parameters: [HostedZoneId]
       - Label: { default: "Cloudflare - only if you selected Cloudflare" }
         Parameters: [CloudflareApiToken]
-      - Label: { default: "Google Cloud DNS - only if you selected Google Cloud DNS" }
-        Parameters: [GcpProject, GcpCredentialsJson]
-      - Label: { default: "DigitalOcean - only if you selected DigitalOcean" }
-        Parameters: [DoAuthToken]
       - Label: { default: "Delegated DNS zone - advanced" }
         Parameters: [DnsZoneName]
-      - Label: { default: "Your own HTTPS certificate - only for Byo mode" }
-        Parameters: [TlsCertificate, TlsCertificateKey, TlsCertificateSecretArn, TlsCertificateKeySecretArn, TlsSecretsKmsKeyArn]
+      - Label: { default: "Developer Access - optional" }
+        Parameters: [AccessSubdomain]
       - Label: { default: "Database - choose one mode" }
         Parameters: [DatabaseMode]
       - Label: { default: "New RDS database - only for NewServer mode" }
@@ -43,10 +40,10 @@ Metadata:
         Parameters: [DatabaseConnectionString]
       - Label: { default: "Existing PostgreSQL server - only for ExistingServer mode" }
         Parameters: [DbServerHost, DbServerPort, DbAdminUsername, DbAdminPassword, DbServerSecurityGroupId, DbSslMode]
+      - Label: { default: "Data volume - required in every database mode" }
+        Parameters: [DataVolumeAz, DataVolumeSnapshotId]
       - Label: { default: "PostgreSQL on this instance - only for Local mode" }
-        Parameters: [LocalDbAdminPassword, DataVolumeSize, DataVolumeAz, DataVolumeSnapshotId]
-      - Label: { default: "Identity provider - use the selected template" }
-        Parameters: [AuthProvider, AuthClientId, AuthClientSecret, AuthAdminRoles, AuthDomain, AuthTenantId, AuthInstance, AuthAuthority, AuthAudience]
+        Parameters: [LocalDbAdminPassword, DataVolumeSize]
       - Label: { default: "AWS network and instance" }
         Parameters: [VpcId, InstanceSubnetId, InstanceType, SshAllowedCidr]
       - Label: { default: "Existing Elastic IP - optional" }
@@ -58,20 +55,13 @@ Metadata:
       ShareSubdomain: { default: "Broch subdomain (default: broch)" }
       BrochMasterKey: { default: "Broch master key (new database: leave blank; reused database or update: enter or keep the existing key)" }
       DnsProvider: { default: "Who manages DNS for your domain?" }
+      DnsSubzone: { default: "Create a Route 53 zone for the Broch subdomain? (you delegate it with NS records)" }
       DnsAutoRecords: { default: "Create DNS records automatically?" }
-      CertMode: { default: "How should Broch get its HTTPS certificate?" }
       AcmeEmail: { default: "Let's Encrypt email (required)" }
       HostedZoneId: { default: "Route 53 hosted zone ID" }
       DnsZoneName: { default: "Delegated DNS zone (advanced; usually blank)" }
       CloudflareApiToken: { default: "Cloudflare API token" }
-      DoAuthToken: { default: "DigitalOcean API token" }
-      GcpProject: { default: "Google Cloud project ID" }
-      GcpCredentialsJson: { default: "Google Cloud DNS service account key (base64)" }
-      TlsCertificate: { default: "HTTPS certificate chain (base64)" }
-      TlsCertificateKey: { default: "HTTPS private key (base64)" }
-      TlsCertificateSecretArn: { default: "Certificate chain secret ARN (instead of the chain above)" }
-      TlsCertificateKeySecretArn: { default: "Private key secret ARN (instead of the key above)" }
-      TlsSecretsKmsKeyArn: { default: "KMS key ARN of those secrets (only for a customer-managed key)" }
+      AccessSubdomain: { default: "Developer Access subdomain (blank: Access off)" }
       DatabaseMode: { default: "Where should PostgreSQL run?" }
       DbSubnetIds: { default: "RDS subnets in two or more Availability Zones" }
       DbInstanceClass: { default: "RDS instance size" }
@@ -85,17 +75,8 @@ Metadata:
       DbSslMode: { default: "How to verify the existing server certificate" }
       LocalDbAdminPassword: { default: "Local database password (blank to generate)" }
       DataVolumeSize: { default: "Local database volume size (GiB)" }
-      DataVolumeAz: { default: "Local database Availability Zone" }
-      DataVolumeSnapshotId: { default: "Restore local database from snapshot (optional)" }
-      AuthProvider: { default: "Identity provider" }
-      AuthClientId: { default: "Application (client) ID" }
-      AuthClientSecret: { default: "Application client secret (required)" }
-      AuthAdminRoles: { default: "Roles allowed to administer Broch" }
-      AuthDomain: { default: "Identity provider tenant domain" }
-      AuthTenantId: { default: "Microsoft Entra tenant ID" }
-      AuthInstance: { default: "Microsoft Entra sign-in URL" }
-      AuthAuthority: { default: "OpenID Connect issuer URL" }
-      AuthAudience: { default: "Auth0 API audience (required for Auth0)" }
+      DataVolumeAz: { default: "Data volume Availability Zone" }
+      DataVolumeSnapshotId: { default: "Restore the data volume from a snapshot (optional)" }
       VpcId: { default: "VPC for Broch" }
       InstanceSubnetId: { default: "Public subnet for the EC2 instance" }
       InstanceType: { default: "EC2 instance size" }
@@ -126,7 +107,9 @@ Parameters:
       cannot decrypt the old data (a Local snapshot restore refuses a blank key). Updating a stack:
       keep the existing value (console: Use existing value; update-stack and change sets:
       UsePreviousValue=true). If you supplied the key, leaving it out or clearing it replaces it, and
-      the next rebuilt instance cannot decrypt the data.
+      the next rebuilt instance cannot decrypt the data. Under a wrong key Broch keeps what it cannot
+      read and starts unconfigured; with the right key it uses that data again. Fix the key rather
+      than setting Broch up again: an admin's change under the wrong key replaces what it kept.
     AllowedPattern: "^$|^[^'\\r\\n]{31,}[^'\\r\\n\\\\]$"
     ConstraintDescription: >-
       must be empty (to generate a key) or at least 32 characters, with no single quote or line
@@ -140,124 +123,109 @@ Parameters:
   DnsZone:
     Type: String
     Description: Enter the domain you own, such as example.com. Put broch in the subdomain field, not here. The default public hostname is broch.example.com.
-    AllowedPattern: "^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$"
-    ConstraintDescription: must be a valid domain name, e.g. example.com.
+    # The lookahead refuses an all-digit last label (example.123, an IP address): the Access domain
+    # <AccessSubdomain>.<DnsZone> ends in it, and Broch refuses that Access domain at start.
+    # MaxLength with ShareSubdomain's: 125 + "." + 63 keeps the host <ShareSubdomain>.<DnsZone> within
+    # 189 characters, the cap Broch applies to the Access domain (253 less a 63-character name and its
+    # dot), so every share name under it is a DNS name. Rules cannot measure the joined name.
+    MaxLength: 125
+    AllowedPattern: "^(?!.*\\.[0-9]+$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$"
+    ConstraintDescription: must be a valid domain name of at most 125 characters whose last label is not all digits, e.g. example.com.
   ShareSubdomain:
     Type: String
     Default: broch
-    Description: Leave broch for broch.example.com and *.broch.example.com. Leave blank to use example.com and *.example.com instead. Replace example.com with your domain.
-    # Empty (apex) or a DNS subdomain of one or more labels. render-secrets.sh interpolates this into
+    Description: Must not be blank. Leave broch for broch.example.com and *.broch.example.com, where example.com is your domain. Broch does not run at the domain itself.
+    # A DNS subdomain of one or more labels, never empty: Broch refuses a Share hostname at the zone
+    # apex (a registrable domain) at start. render-secrets.sh interpolates this into
     # a single-quoted shell literal inside Fn::Sub, so the hostname charset excludes both the '$'
-    # (CFn-var) and "'" (quoting) hazards.
-    AllowedPattern: "^$|^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
-    ConstraintDescription: must be empty (apex) or a DNS subdomain using letters, digits, dots, and hyphens only.
+    # (CFn-var) and "'" (quoting) hazards. MaxLength: see DnsZone's.
+    MaxLength: 63
+    AllowedPattern: "^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+    ConstraintDescription: must be a DNS subdomain of at most 63 characters using letters, digits, dots, and hyphens only (Broch does not run at the domain itself).
   DnsZoneName:
     # Advanced. The zone that auto-DNS WRITES the apex/wildcard A records into, for the DELEGATED case
     # where the DNS zone that owns the records is a subdomain of DnsZone (e.g. DnsZone=example.com for
     # the URLs, but share.example.com is its own delegated zone). Empty (the common case) makes the
     # render fall back to DnsZone, so existing deploys are unchanged. Only the token-provider
-    # (Cloudflare/GoogleCloudDns/DigitalOcean) caddy-dynamicdns path reads this; the Route53 native
-    # RecordSet path resolves its zone from HostedZoneId and ignores it. render-secrets.sh interpolates
-    # this into a single-quoted shell literal inside Fn::Sub, so the same "$"- and "'"-free charset as
-    # DnsZone/ShareSubdomain applies (the AllowedPattern enforces it).
+    # (Cloudflare) caddy-dynamicdns path reads this; the Route53 native RecordSet path resolves its
+    # zone from HostedZoneId (or DnsSubzone=Create's zone) and ignores it. render-secrets.sh
+    # interpolates this into a single-quoted shell literal inside Fn::Sub, so the same "$"- and
+    # "'"-free charset as DnsZone/ShareSubdomain applies (the AllowedPattern enforces it).
     Type: String
     Default: ""
-    Description: Advanced. Leave blank unless your selected non-Route 53 provider manages Broch records in a delegated DNS zone that differs from the domain above. Route 53 ignores this field.
+    Description: Advanced. Leave blank unless your selected non-Route 53 provider manages Broch records in a delegated DNS zone that differs from the domain above. Route 53 ignores this field; leave it blank with DnsSubzone=Create.
     AllowedPattern: "^$|^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$"
     ConstraintDescription: must be empty or a valid domain name, e.g. share.example.com.
   HostedZoneId:
     # Plain String (not AWS::Route53::HostedZone::Id) so it can be empty for the non-Route53
     # providers -- an AWS-specific type validates the "" default unconditionally and would break
-    # them. Required only for DnsProvider=Route53 (enforced by the Route53RequiresHostedZone Rule).
+    # them. Required only for DnsProvider=Route53 with DnsSubzone=Existing (the Route53RequiresHostedZone
+    # Rule); blank with DnsSubzone=Create (SubzoneRequirements), where the stack's own zone replaces it.
     Type: String
     Default: ""
-    Description: Required when DNS provider is Route 53. In the Route 53 console, open the hosted zone for your domain and copy its hosted zone ID. Leave blank for other providers.
-  CertMode:
-    Type: String
-    AllowedValues: [Auto, Byo]
-    Default: Auto
-    Description: Auto (default) obtains and renews HTTPS certificates using the DNS provider you selected. Byo (bring your own) uses the certificate and private key you enter below; you renew them yourself.
-  TlsCertificate:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: >-
-      Only for Byo certificate mode. Enter the base64-encoded PEM full chain, for example
-      base64 -w0 fullchain.pem. The certificate must cover both your Broch hostname and its
-      wildcard; a wildcard alone does not cover the hostname used by the admin console.
-      CloudFormation limits this field to 4,096 bytes, which an RSA chain usually exceeds;
-      use the certificate chain secret ARN below instead.
-  TlsCertificateKey:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: >-
-      Only for Byo certificate mode. Enter the base64-encoded PEM private key, for example
-      base64 -w0 privkey.pem. If it is over 4,096 bytes (an RSA 4096-bit key), use the private
-      key secret ARN below instead.
-  # Byo from a Secrets Manager secret the customer creates and owns: no 4,096-byte parameter limit,
-  # and renewal is a put-secret-value on that secret (the instance's hourly broch-tls-refresh timer
-  # installs it), never a stack update. Each one replaces its inline parameter above (a Rule refuses
-  # both). The instance role gets GetSecretValue on exactly these ARNs, so the FULL ARN (with the
-  # 6-character suffix Secrets Manager appends) is required: IAM matches the complete ARN. The ARN
-  # is Fn::Sub'd into tls-refresh.sh single-quoted; the pattern admits no quote or "$".
-  TlsCertificateSecretArn:
+    Description: Required when DNS provider is Route 53 and DnsSubzone is Existing. In the Route 53 console, open the hosted zone for your domain and copy its hosted zone ID. Leave blank for other providers and for DnsSubzone=Create.
+  # ── Developer Access (optional) ─────────────────────────────────────────────
+  # The Access domain is COMPOSED like the share host (<AccessSubdomain>.<DnsZone>), so it is in the
+  # base zone. Caddy issues its *.<Access domain> certificate by DNS-01 with the same credential, so
+  # that credential must control the base zone: a delegated Share-only zone (DnsZoneName, or a
+  # Route 53 HostedZoneId for the Share host only) cannot run Access on this VM (render-secrets.sh
+  # refuses it at boot; use Compose with-postgres-byo-cert or a zone that holds both names). Empty
+  # (the default) leaves Access off. The Rules refuse an equal subdomain; render-secrets.sh refuses one
+  # under or above ShareSubdomain at boot (Rules have no suffix test). Same "$"- and "'"-free charset as
+  # ShareSubdomain: it is Fn::Sub'd into single-quoted shell literals.
+  AccessSubdomain:
     Type: String
     Default: ""
     Description: >-
-      Only for Byo certificate mode, instead of the certificate chain above. The full ARN of a
-      Secrets Manager secret in this AWS account that holds the PEM full chain (for example
-      created with --secret-string file://fullchain.pem). To renew, put the new chain into the same
-      secret; the instance installs it within an hour.
-    AllowedPattern: "^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]+:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$"
-    ConstraintDescription: must be empty or the full ARN of a Secrets Manager secret, including the 6-character suffix after the name.
-  TlsCertificateKeySecretArn:
-    Type: String
-    Default: ""
-    Description: >-
-      Only for Byo certificate mode, instead of the private key above. The full ARN of a Secrets
-      Manager secret in this AWS account that holds the PEM private key (for example created with
-      --secret-string file://privkey.pem).
-    AllowedPattern: "^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]+:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$"
-    ConstraintDescription: must be empty or the full ARN of a Secrets Manager secret, including the 6-character suffix after the name.
-  # A customer-managed KMS key on those secrets: the instance role is created by this stack, so the
-  # customer can't name it in a grant before the deploy. Set here, the role gets kms:Decrypt on exactly
-  # this key, and only through Secrets Manager (kms:ViaService). A key ARN, never an alias or a
-  # wildcard: IAM matches a key's ARN, and an alias ARN would grant nothing.
-  TlsSecretsKmsKeyArn:
-    Type: String
-    Default: ""
-    Description: >-
-      Applies only to Byo mode with the certificate secret ARNs above; ignored otherwise. Set it only
-      when those secrets are encrypted with a customer-managed KMS key (leave blank for the default
-      aws/secretsmanager key). One key covers both secrets: if both use a customer-managed key, it must
-      be this same key, so both secrets are in its region. Enter the key's full ARN
-      (arn:aws:kms:region:account:key/key-id), not an alias. The stack lets the instance use this key to
-      decrypt the secrets through Secrets Manager only.
-    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]+:key/[A-Za-z0-9-]+$"
-    ConstraintDescription: must be empty or the full ARN of a KMS key (arn:aws:kms:region:account:key/key-id), not an alias.
+      Optional. Developer Access names endpoints under <subdomain>.<your domain>, for example access
+      gives db.access.example.com. Leave blank to keep Access off. It must differ from the Broch
+      subdomain and sit neither under nor above it. Create
+      the DNS record *.access.example.com A 127.200.0.1 yourself (the AccessDnsHint output names it):
+      it resolves to each developer's own machine, never to this instance. The stack issues the
+      *.access.example.com certificate with your DNS provider, so the DNS credential must manage
+      the domain above (not only a delegated Broch zone). Broch reads the domain only from the
+      deployment, never from the app; the README says how to change it on a running instance.
+    AllowedPattern: "^$|^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+    ConstraintDescription: must be empty (Access off) or a DNS subdomain using letters, digits, dots, and hyphens only.
   AcmeEmail:
     Type: String
-    Description: Required in every certificate mode. Contact email for the Let's Encrypt account that issues and renews your certificates (unused when you bring your own certificate).
-    # Required, no Default, in EVERY CertMode: with Auto, Caddy refuses to start with an empty
-    # email (no TLS, no automatic DNS records); in every mode -- Byo included, where the value is
-    # otherwise unused -- the shared compose file refuses to start while it is blank. So a blank
-    # value must fail stack creation here, not boot an unreachable instance. Do not scope this to
-    # Auto with a Rules entry.
+    Description: Required. Contact email for the Let's Encrypt account that issues and renews your certificates.
+    # Required, no Default: Caddy refuses to start with an empty email (no TLS, no automatic DNS
+    # records), and the shared compose file refuses to start while it is blank. So a blank value
+    # must fail stack creation here, not boot an unreachable instance.
     # Written single-quoted to /opt/broch/.env, so a single quote or a backslash is refused (Fn::Sub
     # never re-reads a substituted value, so "$" itself would be harmless; it isn't valid here anyway).
     AllowedPattern: "^[^$\\s@'\\\\]+@[^$\\s@'\\\\]+\\.[^$\\s@'\\\\]+$"
     ConstraintDescription: must be an email address (name@example.com) with no '$', single quote or backslash.
   DnsProvider:
     Type: String
-    AllowedValues: [Route53, Cloudflare, GoogleCloudDns, DigitalOcean]
+    AllowedValues: [Route53, Cloudflare]
     Default: Route53
-    Description: Select the service that manages your domain. Route53 is the default and always needs a hosted zone ID below. For automatic certificates, other providers need credentials in their sections. With Byo certificates, DNS records are manual and provider credentials are not needed.
+    Description: Select the service that manages your domain. Route53 is the default and needs a hosted zone ID below (or DnsSubzone=Create); Cloudflare needs an API token. Broch uses it to issue and renew its HTTPS certificates.
+  # Subzone delegation. Create: the stack creates a public Route 53 hosted zone for the Broch host
+  # (<ShareSubdomain>.<DnsZone>), scopes the instance role's DNS-01 policy to it, puts the A records in
+  # it, and outputs its name servers for the customer to add as NS records at their parent zone. No
+  # token or access to the parent zone is needed. The zone is the stack's: deleting the stack deletes
+  # it (a new stack gets new name servers), and changing ShareSubdomain or DnsZone replaces it. The
+  # Access domain (<AccessSubdomain>.<DnsZone>) is outside that zone, so the Rules refuse Access here.
+  # Existing (the default) is the behaviour before this option: no zone, HostedZoneId names yours.
+  DnsSubzone:
+    Type: String
+    AllowedValues: [Existing, Create]
+    Default: Existing
+    Description: >-
+      Existing (default) uses a DNS zone you already have. Create makes a new Route 53 hosted zone for
+      the Broch subdomain only (for example broch.example.com) and outputs its four name servers; add
+      them as NS records for that subdomain at your DNS provider. Broch then needs no token or access
+      to your domain's zone. Needs DNS provider Route53, a Broch subdomain, a blank hosted zone ID and
+      Developer Access off. Choose it on the first deploy; switching a running stack takes Broch off
+      the air until DNS is redone (README). Deleting the stack deletes the zone; remove the NS records
+      first.
   DnsAutoRecords:
     Type: String
     AllowedValues: [Auto, Manual]
     Default: Auto
-    Description: Auto (default) creates the Broch hostname and wildcard A records. Choose Manual if you will manage those records yourself, including when a load balancer or proxy sits in front of Broch. Byo certificate mode always uses manual DNS records.
+    Description: Auto (default) creates the Broch hostname and wildcard A records. Choose Manual if you will manage those records yourself, including when a load balancer or proxy sits in front of Broch.
   CloudflareApiToken:
     Type: String
     NoEcho: true
@@ -265,24 +233,6 @@ Parameters:
     Description: Only when DNS provider is Cloudflare. Create a token with Zone Read and DNS Edit access to your zone.
     AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$"
     ConstraintDescription: must not contain a single quote or a line break, or end with a backslash.
-  DoAuthToken:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: Only when DNS provider is DigitalOcean. Enter an API token that can edit DNS records for your domain.
-    AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$"
-    ConstraintDescription: must not contain a single quote or a line break, or end with a backslash.
-  GcpProject:
-    Type: String
-    Default: ""
-    Description: Only when DNS provider is Google Cloud DNS. Enter the project ID that contains your managed zone.
-    AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$"
-    ConstraintDescription: must not contain a single quote or a line break, or end with a backslash.
-  GcpCredentialsJson:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: Only when DNS provider is Google Cloud DNS. Enter a base64-encoded service account JSON key with DNS Admin access, for example base64 -w0 sa.json.
 
   # ── Database ────────────────────────────────────────────────────────────────
   DatabaseMode:
@@ -294,14 +244,16 @@ Parameters:
       ExistingDatabase connects with a connection string you provide. ExistingServer
       creates a Broch database on a PostgreSQL server you already run. Local runs
       PostgreSQL on this EC2 instance; you must manage backups with EBS snapshots.
-  # ── Local (on-box Postgres) database mode ─────────────────────────────────────
-  # Local runs the bundled Postgres on a dedicated EBS gp3 volume mounted at the Docker named-volumes
-  # path (/var/lib/docker/volumes) BEFORE Docker installs, so the postgres_data named volume lives on
-  # it and is preserved across instance stop/start + a stack-delete snapshot. Mirrors bicep/azure-vm's databaseMode=Local (dedicated data
-  # disk). AWS-specific: the volume is created in DataVolumeAz (the instance's AZ — a Subnet parameter's
-  # AZ is not derivable in pure CFN, so it is a required input in Local mode) and attached AT LAUNCH via
-  # the instance's Volumes property (a separate VolumeAttachment would deadlock against the instance's
-  # CreationPolicy health-signal). The nitro NVMe device is resolved by volume-id, never a hardcoded name.
+  # ── Data volume (every database mode), and Local (on-box Postgres) mode ───────
+  # Every stack has a dedicated EBS gp3 volume mounted at the Docker named-volumes path
+  # (/var/lib/docker/volumes) BEFORE Docker installs, so the named volumes live on it: Caddy's
+  # certificates and ACME account in every mode, and the bundled Postgres's data in Local mode. They are
+  # preserved across an instance stop/start, an instance replacement and a stack-delete snapshot. Mirrors
+  # bicep/azure-vm's dedicated data disk. AWS-specific: the volume is created in DataVolumeAz (the
+  # instance's AZ — a resource cannot read a Subnet parameter's AZ, so it is a required input a Rule checks) and
+  # attached AT LAUNCH via the instance's Volumes property (a separate VolumeAttachment would deadlock
+  # against the instance's CreationPolicy health-signal). The nitro NVMe device is resolved by volume-id,
+  # never a hardcoded name.
   LocalDbAdminPassword:
     Type: String
     NoEcho: true
@@ -323,22 +275,24 @@ Parameters:
     Description: >-
       Only for Local mode. Size of the EBS volume holding PostgreSQL data; 20 GiB
       is the default. If you increase it after deployment, also grow its filesystem.
+      Other modes use a 4 GiB volume, which holds only Caddy's certificates.
   DataVolumeAz:
     Type: String
     Default: ""
     Description: >-
-      Required only for Local mode. Enter the Availability Zone of the public
-      instance subnet you select below, such as us-east-1a. The data volume must
-      be in the same zone as the EC2 instance.
+      Required. Enter the Availability Zone of the public instance subnet you select
+      below, such as us-east-1a. The data volume must be in the same zone as the EC2
+      instance. It cannot change on a stack update; to move to another zone, restore
+      a snapshot of the data volume in a new stack.
     AllowedPattern: "^$|^[a-z]{2}(-[a-z]+)+-[0-9][a-z]$"
-    ConstraintDescription: must be empty or an AZ id like us-east-1a (or us-gov-west-1a).
+    ConstraintDescription: must be an AZ id like us-east-1a (or us-gov-west-1a).
   DataVolumeSnapshotId:
     Type: String
     Default: ""
     Description: >-
-      Only for a new Local mode stack that restores an existing EBS snapshot.
-      Leave blank for a new database. Use the original database password, Broch
-      master key, and Broch version. Do not change this field on a stack update.
+      Only for a new stack that restores an existing EBS snapshot. Leave blank for a
+      new data volume. In Local mode, use the original database password, Broch master
+      key, and Broch version. It cannot change on a stack update.
     AllowedPattern: "^$|^snap-[0-9a-f]{8,17}$"
     ConstraintDescription: must be empty or an EBS snapshot id like snap-0123456789abcdef0.
   DatabaseConnectionString:
@@ -392,6 +346,8 @@ Parameters:
   DbServerPort:
     Type: Number
     Default: 5432
+    MinValue: 1
+    MaxValue: 65535
     Description: Only for ExistingServer mode. PostgreSQL port, normally 5432.
   DbAdminUsername:
     Type: String
@@ -403,13 +359,13 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
-    Description: Only for ExistingServer mode. Password for the administrator above; stored in Secrets Manager for first-boot setup.
+    Description: Only for ExistingServer mode. Password for the administrator above; stored in Secrets Manager for first-boot setup, which then deletes it. Keep it unchanged on stack updates (see the README).
   DbServerSecurityGroupId:
     # Plain String (not AWS::EC2::SecurityGroup::Id) for the same reason as DbSubnetIds:
     # AWS-specific types validate the "" default unconditionally, breaking non-ExistingServer deploys.
     Type: String
     Default: ""
-    Description: Only for ExistingServer mode. The database security group ID. This stack adds a rule allowing PostgreSQL traffic from the Broch instance.
+    Description: Only for ExistingServer mode. The database security group ID. This stack adds a rule allowing traffic on DbServerPort from the Broch instance.
   DbSslMode:
     # Governs BOTH the one-time admin carve (psql) and broch's own connection string. There is no
     # plaintext/no-TLS option on purpose: the carve sends the server's admin password over this link.
@@ -425,45 +381,6 @@ Parameters:
       server certificate comes from a public CA, including RDS Proxy. Require
       encrypts traffic but does not verify the server; use it only if neither
       verified mode works. See the template README for details.
-
-  # ── Identity provider (boot floor) ──────────────────────────────────────────
-  # The free-text auth fields below are templated into /opt/broch/.env via Fn::Sub, single-quoted,
-  # so docker compose takes them literally; their AllowedPattern refuses only what single quotes
-  # can't carry (a quote, a line break, a trailing backslash). AuthClientSecret is fetched from
-  # Secrets Manager at boot and written single-quoted too, so it carries the same pattern.
-  AuthProvider:
-    Type: String
-    Default: ""
-    Description: Published launch links fix this value. If you built your own template, choose the provider configured for your app. Broch has no local login.
-    # Exact spellings: the per-provider Rules below compare case-sensitively while Broch binds the
-    # provider case-insensitively, so "auth0" would boot as Auth0 having skipped the Auth0 Rules.
-    AllowedValues: ["", AzureAd, EntraExternalId, Auth0, Okta, Oidc]
-    AllowedPattern: "^[^$]*$"
-    ConstraintDescription: must not contain a '$' character.
-  AuthClientId:
-    Type: String
-    Default: ""
-    Description: Required. Copy the application or client ID from the identity provider app you created for Broch.
-    AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$"
-    ConstraintDescription: must not contain a single quote or a line break, or end with a backslash.
-  AuthClientSecret:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: Required. Create a confidential client in your identity provider and enter its client secret. Broch needs it for server-side sign-in. The stack stores it in your AWS Secrets Manager.
-    AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$"
-    ConstraintDescription: must not contain a single quote or a line break, or end with a backslash.
-  AuthAdminRoles:
-    Type: String
-    Default: broch_admin
-    Description: Comma-separated identity provider role names that can administer Broch. Default is broch_admin; assign that role to your first administrator.
-    AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$"
-    ConstraintDescription: must not contain a single quote or a line break, or end with a backslash.
-  AuthDomain: { Type: String, Default: "", Description: "Required for Auth0 or Okta. Enter your tenant domain, such as tenant.auth0.com; omit https://.", AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$", ConstraintDescription: "must not contain a single quote or a line break, or end with a backslash." }
-  AuthTenantId: { Type: String, Default: "", Description: "Required for Microsoft Entra ID. Copy the Directory (tenant) ID from your app registration.", AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$", ConstraintDescription: "must not contain a single quote or a line break, or end with a backslash." }
-  AuthInstance: { Type: String, Default: "", Description: "Required for Microsoft Entra ID: https://login.microsoftonline.com/ for AzureAd, https://<tenant>.ciamlogin.com/ for EntraExternalId.", AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$", ConstraintDescription: "must not contain a single quote or a line break, or end with a backslash." }
-  AuthAuthority: { Type: String, Default: "", Description: "Required for OpenID Connect. Enter the full HTTPS issuer URL published by your provider.", AllowedPattern: "^$|^[^'\\r\\n]*[^'\\r\\n\\\\]$", ConstraintDescription: "must not contain a single quote or a line break, or end with a backslash." }
-  AuthAudience: { Type: String, Default: "", Description: "Required for Auth0: the Identifier of the Auth0 API your Broch application has user access to (Applications > APIs). Ignored by other providers.", MaxLength: 500, AllowedPattern: "^[^'\\s\\\\]*$", ConstraintDescription: "must not contain whitespace, a single quote or a backslash, and must be at most 500 characters." }
 
   # ── Compute & network ───────────────────────────────────────────────────────
   VpcId:
@@ -500,18 +417,18 @@ Parameters:
     # Pinned to one Canonical release serial, NOT the stable/current alias (deploy-lint rejects
     # /current/). CloudFormation re-resolves an SSM-typed parameter on EVERY stack update, so "current"
     # hands the Instance a new ImageId whenever Canonical publishes (every few weeks) and any update --
-    # even a one-parameter change -- REPLACES the instance (and in Local mode rolls back: the new
-    # instance cannot attach the data volume the old one holds). A serial path keeps resolving to the
-    # same AMI, so updates keep the instance. Canonical still publishes every serial back to 2024
-    # (checked 2026-09-26); if one were withdrawn, updates would fail until UbuntuAmi moves to a newer
-    # serial (a replacement). Bump the serial in a template release; the running box patches itself
+    # even a one-parameter change -- REPLACES the instance (and rolls back: the new instance cannot
+    # attach the data volume the old one holds). A serial path keeps resolving to the
+    # same AMI, so updates keep the instance. Not every serial resolves; if a stack's stops resolving,
+    # updates fail until UbuntuAmi moves to another serial (a replacement). Bump the serial in a template release; the running box patches itself
     # via unattended-upgrades in between. x86: the same path with amd64 in place of arm64.
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/canonical/ubuntu/server/24.04/stable/20260923/arm64/hvm/ebs-gp3/ami-id
     Description: >-
       Advanced. Leave the default Ubuntu 24.04 image unless you need another
       architecture. The AMI must match the EC2 instance type. Changing this
-      field replaces the instance; replacement is unsupported in Local database mode.
+      field replaces the instance: stop it, detach the data volume and free the Elastic IP first
+      (see the README).
   SshAllowedCidr:
     Type: String
     Default: ""
@@ -520,10 +437,10 @@ Parameters:
   # ── Image (advanced) ────────────────────────────────────────────────────────
   BrochVersion:
     Type: String
-    Default: "1.36.0"
+    Default: "2.1.3"
     # A Docker tag: spliced into a sed replacement in set-version.sh, so no | or spaces.
     AllowedPattern: "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
-    ConstraintDescription: must be a Docker image tag (letters, digits, _ . -), e.g. 1.31.0 or latest.
+    ConstraintDescription: must be a Docker image tag (letters, digits, _ . -), e.g. 2.1.0 or latest.
     Description: >-
       Leave the pinned default for a new deployment. When redeploying with an
       existing database, enter the version that database currently runs; a newer
@@ -544,9 +461,9 @@ Conditions:
   IsNewServer: !Equals [!Ref DatabaseMode, NewServer]
   IsExistingDatabase: !Equals [!Ref DatabaseMode, ExistingDatabase]
   IsExistingServer: !Equals [!Ref DatabaseMode, ExistingServer]
-  # Local (on-box Postgres): gates the dedicated EBS data volume, its at-launch attachment, and the
-  # on-box Postgres password secret. Local requires NONE of the RDS / connection-string / existing-server
-  # params, so no Rule asserts them for it (it simply matches none of the mode-keyed Rules below).
+  # Local (on-box Postgres): gates the on-box Postgres password secret and the data volume's size. Local
+  # requires NONE of the RDS / connection-string / existing-server params, so no Rule asserts them for it
+  # (it simply matches none of the mode-keyed Rules below).
   IsLocal: !Equals [!Ref DatabaseMode, Local]
   # Empty LocalDbAdminPassword => generate the on-box Postgres password; set => use the supplied value.
   HasLocalDbPassword: !Not [!Equals [!Ref LocalDbAdminPassword, ""]]
@@ -554,101 +471,59 @@ Conditions:
   CreateElasticIp: !Equals [!Ref ElasticIpAllocationId, ""]
   # Empty BrochMasterKey => MasterKeySecret generates the key; set => it stores the supplied value.
   HasMasterKey: !Not [!Equals [!Ref BrochMasterKey, ""]]
-  IsByoCert: !Equals [!Ref CertMode, Byo]
-  # Byo: each half of the certificate pair comes from the stack's own secret (the inline base64
-  # parameter) or from a customer secret named by ARN. The ByoCert* Rules allow exactly one per half.
-  ReadTlsCertificateSecretArn: !And [!Condition IsByoCert, !Not [!Equals [!Ref TlsCertificateSecretArn, ""]]]
-  ReadTlsCertificateKeySecretArn: !And [!Condition IsByoCert, !Not [!Equals [!Ref TlsCertificateKeySecretArn, ""]]]
-  CreateTlsCertSecret: !And [!Condition IsByoCert, !Not [!Condition ReadTlsCertificateSecretArn]]
-  CreateTlsKeySecret: !And [!Condition IsByoCert, !Not [!Condition ReadTlsCertificateKeySecretArn]]
-  ReadCustomerTlsSecret: !Or [!Condition ReadTlsCertificateSecretArn, !Condition ReadTlsCertificateKeySecretArn]
-  DecryptCustomerTlsSecret: !And [!Condition ReadCustomerTlsSecret, !Not [!Equals [!Ref TlsSecretsKmsKeyArn, ""]]]
-  # The public host is <ShareSubdomain>.<DnsZone>, or the zone apex when ShareSubdomain is empty.
-  HasShareSubdomain: !Not [!Equals [!Ref ShareSubdomain, ""]]
+  # Developer Access: on when AccessSubdomain is set; Caddy then issues its certificate.
+  HasAccessSubdomain: !Not [!Equals [!Ref AccessSubdomain, ""]]
   # Route 53 is the only provider the STACK manages DNS resources for (native apex/wildcard
   # RecordSets and the instance-role DNS-01 policy). The token-based providers run on a domain
   # hosted OFF Route 53, so those resources are skipped; their A records come from caddy-dynamicdns
-  # on the instance (DnsAutoRecords=Auto with CertMode=Auto) or from the customer (Manual / Byo).
+  # on the instance (DnsAutoRecords=Auto) or from the customer (Manual).
   IsRoute53: !Equals [!Ref DnsProvider, Route53]
-  # The native apex/wildcard A records are created only when Route 53 owns the domain, the operator
-  # wants the appliance to manage records (DnsAutoRecords=Auto), AND this is not a Byo-cert deploy.
-  # DnsAutoRecords=Manual skips them so the operator owns the records -- required when an ALB /
-  # reverse proxy / NAT fronts the instance (clients must resolve to that front-end, not the Elastic
-  # IP). CertMode=Byo forces Manual for EVERY provider (matching the bicep sibling's effectiveDnsAuto
-  # and render-secrets.sh's CertMode!=Byo guard on the token path), so a Byo customer is never
-  # surprised by auto-created records. This does NOT gate the DNS-01 IAM policy above: cert issuance
-  # needs the role whether records are auto or manual.
+  # Subzone delegation: the stack creates and owns the Broch host's Route 53 zone.
+  CreatesSubzone: !Equals [!Ref DnsSubzone, Create]
+  # The native apex/wildcard A records are created only when Route 53 owns the domain AND the
+  # operator wants the appliance to manage records (DnsAutoRecords=Auto). DnsAutoRecords=Manual
+  # skips them so the operator owns the records -- required when an ALB / reverse proxy / NAT fronts
+  # the instance (clients must resolve to that front-end, not the Elastic IP). This does NOT gate the
+  # DNS-01 IAM policy: cert issuance needs the role whether records are auto or manual.
   IsRoute53AutoRecords: !And
     - !Equals [!Ref DnsProvider, Route53]
     - !Equals [!Ref DnsAutoRecords, Auto]
-    - !Not [!Equals [!Ref CertMode, Byo]]
-  # UseGoogleDns gates the GcpCredsPath .env value. The other providers are selected at
-  # boot by render-secrets.sh switching on ${DnsProvider}, so they need no Condition here.
-  UseGoogleDns: !Equals [!Ref DnsProvider, GoogleCloudDns]
   HasSsh: !Not [!Equals [!Ref SshAllowedCidr, ""]]
   # Each user-supplied secret is stashed in Secrets Manager (and read at boot) only
   # when actually provided — so it never has to ride along in UserData.
   HasCloudflareToken: !Not [!Equals [!Ref CloudflareApiToken, ""]]
-  HasDoToken: !Not [!Equals [!Ref DoAuthToken, ""]]
-  HasGcpCreds: !Not [!Equals [!Ref GcpCredentialsJson, ""]]
-  # Always true for a stack that passes AuthRequiresClientCredentials; kept as a fail-safe guard.
-  HasAuthClientSecret: !Not [!Equals [!Ref AuthClientSecret, ""]]
   HasRegistryPassword: !Not [!Equals [!Ref RegistryPassword, ""]]
 
 # Fail fast at stack create/update (before any resource is built) on required
-# identity, DNS, database, and certificate inputs.
+# DNS and database inputs.
 Rules:
-  AuthRequiresClientCredentials:
-    Assertions:
-      - Assert: !Not [!Equals [!Ref AuthProvider, ""]]
-        AssertDescription: AuthProvider is required - Broch has no local login.
-      - Assert: !Not [!Equals [!Ref AuthClientId, ""]]
-        AssertDescription: AuthClientId is required for every identity provider.
-      - Assert: !Not [!Equals [!Ref AuthClientSecret, ""]]
-        AssertDescription: AuthClientSecret is required for Broch's server-side sign-in.
-  # CloudFormation Rules cannot conditionally match a URL pattern. Entra uses the
-  # tenant/instance inputs; an authority override is offered only for generic OIDC.
-  AuthAzureAdUsesDerivedAuthority:
-    RuleCondition: !Equals [!Ref AuthProvider, AzureAd]
-    Assertions:
-      - Assert: !Equals [!Ref AuthAuthority, ""]
-        AssertDescription: Leave AuthAuthority blank for AzureAd. Broch derives the required v2.0 authority from AuthInstance and AuthTenantId; v1 does not support signed refresh identity.
-  AuthAzureAdRequiresTenant:
-    RuleCondition: !Or [!Equals [!Ref AuthProvider, AzureAd], !Equals [!Ref AuthProvider, EntraExternalId]]
-    Assertions:
-      - Assert: !And [!Not [!Equals [!Ref AuthTenantId, ""]], !Not [!Equals [!Ref AuthInstance, ""]]]
-        AssertDescription: AuthTenantId and AuthInstance are required for AzureAd and EntraExternalId.
-  AuthDomainProviderRequiresDomain:
-    RuleCondition: !Or [!Equals [!Ref AuthProvider, Auth0], !Equals [!Ref AuthProvider, Okta]]
-    Assertions:
-      - Assert: !Not [!Equals [!Ref AuthDomain, ""]]
-        AssertDescription: AuthDomain is required for Auth0 and Okta.
-  AuthAuth0RequiresAudience:
-    RuleCondition: !Equals [!Ref AuthProvider, Auth0]
-    Assertions:
-      - Assert: !Not [!Equals [!Ref AuthAudience, ""]]
-        AssertDescription: AuthAudience is required for Auth0 - the Identifier of the Auth0 API your Broch application has user access to. Broch refuses to start as Auth0 without it.
-  AuthOidcRequiresAuthority:
-    RuleCondition: !Equals [!Ref AuthProvider, Oidc]
-    Assertions:
-      - Assert: !Not [!Equals [!Ref AuthAuthority, ""]]
-        AssertDescription: AuthAuthority is required for Oidc.
-  # The DNS-token rules are guarded with `CertMode != Byo`: in Byo mode Caddy serves a
-  # supplied cert and never runs ACME DNS-01, so the provider token is unused. A customer
-  # whose domain is on Cloudflare and who brings their own cert legitimately sets
-  # DnsProvider=Cloudflare with an empty token — these rules must not reject that.
+  # Caddy issues every certificate by DNS-01, so the selected provider always needs its credential.
   CloudflareRequiresToken:
-    RuleCondition: !And
-      - !Equals [!Ref DnsProvider, Cloudflare]
-      - !Not [!Equals [!Ref CertMode, Byo]]
+    RuleCondition: !Equals [!Ref DnsProvider, Cloudflare]
     Assertions:
       - Assert: !Not [!Equals [!Ref CloudflareApiToken, ""]]
         AssertDescription: CloudflareApiToken is required when DnsProvider=Cloudflare (Caddy's DNS-01 has no credential otherwise).
   Route53RequiresHostedZone:
-    RuleCondition: !Equals [!Ref DnsProvider, Route53]
+    RuleCondition: !And
+      - !Equals [!Ref DnsProvider, Route53]
+      - !Equals [!Ref DnsSubzone, Existing]
     Assertions:
       - Assert: !Not [!Equals [!Ref HostedZoneId, ""]]
-        AssertDescription: Enter the hosted zone ID whenever the DNS provider is Route53, including when you bring your own certificate. Leave it blank for other DNS providers.
+        AssertDescription: Enter the hosted zone ID whenever the DNS provider is Route53 and DnsSubzone is Existing. Leave it blank for other DNS providers.
+  # The created zone is <ShareSubdomain>.<DnsZone>; the instance role issues
+  # its certificate, so Route 53 is the provider; and it replaces HostedZoneId. The Access domain sits
+  # beside the Broch host, outside the zone, so the one credential could not issue its certificate.
+  SubzoneRequirements:
+    RuleCondition: !Equals [!Ref DnsSubzone, Create]
+    Assertions:
+      - Assert: !Equals [!Ref DnsProvider, Route53]
+        AssertDescription: DnsSubzone=Create needs DnsProvider=Route53 (the stack creates a Route 53 zone and the instance role issues the certificate in it).
+      - Assert: !Equals [!Ref HostedZoneId, ""]
+        AssertDescription: Leave HostedZoneId blank with DnsSubzone=Create - the stack uses the zone it creates.
+      - Assert: !Equals [!Ref DnsZoneName, ""]
+        AssertDescription: Leave DnsZoneName blank with DnsSubzone=Create - the stack writes into the zone it creates.
+      - Assert: !Equals [!Ref AccessSubdomain, ""]
+        AssertDescription: Leave AccessSubdomain blank with DnsSubzone=Create - the Access domain is outside the created zone, so its certificate cannot be issued there. Use DnsSubzone=Existing with a zone that holds both names.
   NewServerRequiresSubnets:
     RuleCondition: !Equals [!Ref DatabaseMode, NewServer]
     Assertions:
@@ -660,33 +535,13 @@ Rules:
                 - !Ref DbSubnetIds
                 - ""
         AssertDescription: DbSubnetIds (two or more subnets in different AZs) is required when DatabaseMode=NewServer.
-  # Byo needs the chain and the key, each from exactly one source: the inline base64 parameter or a
-  # Secrets Manager secret ARN. Both set would leave a stack secret nobody reads beside the one used.
-  ByoCertRequiresCertAndKey:
-    RuleCondition: !Equals [!Ref CertMode, Byo]
+  # Developer Access must not share names with Broch's own host. Rules have no suffix test, so the
+  # under/above cases (and a difference only in letter case) are refused by render-secrets.sh at boot.
+  AccessSubdomainNeedsSeparateShareHost:
+    RuleCondition: !Not [!Equals [!Ref AccessSubdomain, ""]]
     Assertions:
-      - Assert: !Or [!Not [!Equals [!Ref TlsCertificate, ""]], !Not [!Equals [!Ref TlsCertificateSecretArn, ""]]]
-        AssertDescription: CertMode=Byo needs the certificate chain - set TlsCertificate (base64 PEM) or TlsCertificateSecretArn (a Secrets Manager secret holding it).
-      - Assert: !Or [!Not [!Equals [!Ref TlsCertificateKey, ""]], !Not [!Equals [!Ref TlsCertificateKeySecretArn, ""]]]
-        AssertDescription: CertMode=Byo needs the private key - set TlsCertificateKey (base64 PEM) or TlsCertificateKeySecretArn (a Secrets Manager secret holding it).
-      - Assert: !Or [!Equals [!Ref TlsCertificate, ""], !Equals [!Ref TlsCertificateSecretArn, ""]]
-        AssertDescription: Set TlsCertificate or TlsCertificateSecretArn, not both.
-      - Assert: !Or [!Equals [!Ref TlsCertificateKey, ""], !Equals [!Ref TlsCertificateKeySecretArn, ""]]
-        AssertDescription: Set TlsCertificateKey or TlsCertificateKeySecretArn, not both.
-  DigitalOceanRequiresToken:
-    RuleCondition: !And
-      - !Equals [!Ref DnsProvider, DigitalOcean]
-      - !Not [!Equals [!Ref CertMode, Byo]]
-    Assertions:
-      - Assert: !Not [!Equals [!Ref DoAuthToken, ""]]
-        AssertDescription: DoAuthToken is required when DnsProvider=DigitalOcean.
-  GoogleDnsRequiresCreds:
-    RuleCondition: !And
-      - !Equals [!Ref DnsProvider, GoogleCloudDns]
-      - !Not [!Equals [!Ref CertMode, Byo]]
-    Assertions:
-      - Assert: !And [!Not [!Equals [!Ref GcpProject, ""]], !Not [!Equals [!Ref GcpCredentialsJson, ""]]]
-        AssertDescription: GcpProject and GcpCredentialsJson are both required when DnsProvider=GoogleCloudDns.
+      - Assert: !Not [!Equals [!Ref AccessSubdomain, !Ref ShareSubdomain]]
+        AssertDescription: AccessSubdomain must differ from ShareSubdomain and sit neither under nor above it (Share and Access would claim the same names).
   ExistingServerRequiresAdmin:
     RuleCondition: !Equals [!Ref DatabaseMode, ExistingServer]
     Assertions:
@@ -701,14 +556,18 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref DatabaseConnectionString, ""]]
         AssertDescription: DatabaseConnectionString is required when DatabaseMode=ExistingDatabase.
-  LocalRequiresAz:
-    # Local's EBS data volume is created in DataVolumeAz and attached to the instance at launch; an EBS
-    # volume can only attach to an instance in its OWN AZ, and a Subnet parameter's AZ is not derivable
-    # in CloudFormation — so the AZ must be supplied and must match InstanceSubnetId's AZ.
-    RuleCondition: !Equals [!Ref DatabaseMode, Local]
+  DataVolumeRequiresAz:
+    # The EBS data volume is created in DataVolumeAz and attached to the instance at launch; an EBS
+    # volume can only attach to an instance in its OWN AZ, and a resource cannot read a Subnet parameter's
+    # AZ — so the AZ must be supplied. A Rule can read it, so a wrong one is refused before anything is built.
     Assertions:
       - Assert: !Not [!Equals [!Ref DataVolumeAz, ""]]
-        AssertDescription: DataVolumeAz (the AZ of InstanceSubnetId) is required when DatabaseMode=Local.
+        AssertDescription: DataVolumeAz (the AZ of InstanceSubnetId) is required.
+      - Assert:
+          Fn::Contains:
+            - [!Ref DataVolumeAz]
+            - Fn::ValueOf: [InstanceSubnetId, AvailabilityZone]
+        AssertDescription: DataVolumeAz must be the AZ of InstanceSubnetId.
   ElasticIpAllocationRequiresAddress:
     # The allocation id drives the association; the address feeds DNS, broch's public-IP seed and the
     # outputs. Pure CloudFormation can't look one up from the other, so both are required together
@@ -799,10 +658,24 @@ Resources:
       Name: !Sub
         - "${AWS::StackName}-${Salt}/broch-db-password"
         - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
-      Description: Master password for the provisioned RDS Postgres.
+      Description: Master password for the provisioned RDS Postgres. It only provisions; Broch runs as broch_app.
       GenerateSecretString:
         SecretStringTemplate: '{"username":"broch"}'
         GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # Generated password for broch_app, the role Broch runs as on the new RDS (ExcludePunctuation so it's
+  # safe to carry through the boot SQL and the connection string unquoted).
+  AppDbPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: IsNewServer
+    Properties:
+      Name: !Sub
+        - "${AWS::StackName}-${Salt}/broch-app-db-password"
+        - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
+      Description: Password for broch_app, the runtime database role on the provisioned RDS Postgres.
+      GenerateSecretString:
         PasswordLength: 32
         ExcludePunctuation: true
 
@@ -818,7 +691,8 @@ Resources:
   # operator can recover it and pass it as LocalDbAdminPassword (MasterKeySecret above does the same
   # for the master key). Deliberately NOT set on the database password secrets below: the RDS master
   # password re-syncs from the new secret via its dynamic
-  # reference, and the ExistingServer carve re-ALTERs the broch role on the next boot.
+  # reference, and the NewServer boot SQL re-ALTERs broch_app on the next boot. (ExistingServer's carve
+  # runs only once, so BrochRolePasswordSecret below must never be renamed: see its comment.)
   # DeletionPolicy Retain, as for MasterKeySecret: a stack delete leaves the data volume's final EBS
   # snapshot, and restoring it (DataVolumeSnapshotId) needs the password its data directory was
   # initialised with. A generated one would otherwise be deleted with the stack, at once. The secret
@@ -841,7 +715,13 @@ Resources:
         - { PasswordLength: 32, ExcludePunctuation: true }
 
   # ── ExistingServer carve secrets ─────────────────────────────────────────────
-  # Admin password: used ONCE at boot to create the brochdb + broch role, then dropped.
+  # Admin password: used ONCE, at the first instance's first boot, to create the brochdb + broch role.
+  # render-secrets.sh then deletes this secret (no recovery window), because every container on the
+  # instance can reach the instance role: a replaced instance finds it gone and skips the carve. So
+  # CloudFormation's record outlives the secret: never change this resource's properties in a template
+  # release, because an update of it fails on the missing secret (an update that changes
+  # DbAdminPassword or the stack's tags does, and rolls back; the README says so). A stack delete
+  # treats the missing secret as deleted.
   DbAdminPasswordSecret:
     Type: AWS::SecretsManager::Secret
     Condition: IsExistingServer
@@ -853,7 +733,9 @@ Resources:
         - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
       SecretString: !Ref DbAdminPassword
   # Generated password for the least-priv broch role (ExcludePunctuation so it's safe to
-  # carry through the carve SQL and the connection string unquoted).
+  # carry through the carve SQL and the connection string unquoted). The carve sets it once, at the
+  # first boot, and a replaced instance reads it again: a template release that renamed (replaced) this
+  # secret would mint a password the role does not have, and no later boot could set it.
   BrochRolePasswordSecret:
     Type: AWS::SecretsManager::Secret
     Condition: IsExistingServer
@@ -902,55 +784,27 @@ Resources:
         - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
       SecretString: !Ref DatabaseConnectionString
 
-  AuthClientSecretSecret:
+  # Sign-in setup token, on every stack. Generated here, in the customer's account,
+  # so the operator reads it from Secrets Manager with their own AWS credentials (the SetupTokenCommand
+  # output) instead of from a shell on the instance, and its value never appears in UserData, an
+  # output or command output on the instance. render-secrets.sh writes it into .env as
+  # BROCH_SETUP_TOKEN at first boot; Broch then uses it instead of writing /app/broch-setup-token.
+  #  - 44 letters and digits (~260 bits): Broch needs at least 32 bytes, and alphanumerics carry
+  #    through the single-quoted .env line unchanged. It does not expire; Broch accepts it once per
+  #    server start, and only while it has no identity provider.
+  #  - a stack update keeps it (unchanged properties), and an instance replacement reads it again.
+  #    The instance reads it at first boot only: NEVER edit GenerateSecretString or the Name in a
+  #    template release, or an update re-mints a value the running instance never read (deploy-lint
+  #    R4 pins both).
+  #  - deleted with the stack, at once (no Retain): it guards nothing a later stack needs.
+  SetupTokenSecret:
     Type: AWS::SecretsManager::Secret
-    Condition: HasAuthClientSecret
     Properties:
       Name: !Sub
-        - "${AWS::StackName}-${Salt}/broch-auth-client-secret"
+        - "${AWS::StackName}-${Salt}/broch-setup-token"
         - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
-      SecretString: !Ref AuthClientSecret
-
-  # BYO-cert: the supplied wildcard cert + key (base64 PEM), fetched at boot and
-  # decoded into /opt/broch/certs/ by tls-refresh.sh. The private key especially must not ride in
-  # UserData. Each is created only for the inline parameter: with TlsCertificateSecretArn /
-  # TlsCertificateKeySecretArn the instance reads the customer's own secret instead.
-  TlsCertSecret:
-    Type: AWS::SecretsManager::Secret
-    Condition: CreateTlsCertSecret
-    Metadata: { cfn-lint: { config: { ignore_checks: [W1030] } } }
-    Properties:
-      Name: !Sub
-        - "${AWS::StackName}-${Salt}/broch-tls-cert"
-        - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
-      SecretString: !Ref TlsCertificate
-  TlsKeySecret:
-    Type: AWS::SecretsManager::Secret
-    Condition: CreateTlsKeySecret
-    Metadata: { cfn-lint: { config: { ignore_checks: [W1030] } } }
-    Properties:
-      Name: !Sub
-        - "${AWS::StackName}-${Salt}/broch-tls-key"
-        - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
-      SecretString: !Ref TlsCertificateKey
-
-  DoTokenSecret:
-    Type: AWS::SecretsManager::Secret
-    Condition: HasDoToken
-    Properties:
-      Name: !Sub
-        - "${AWS::StackName}-${Salt}/broch-do-token"
-        - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
-      SecretString: !Ref DoAuthToken
-
-  GcpCredsSecret:
-    Type: AWS::SecretsManager::Secret
-    Condition: HasGcpCreds
-    Properties:
-      Name: !Sub
-        - "${AWS::StackName}-${Salt}/broch-gcp-creds"
-        - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
-      SecretString: !Ref GcpCredentialsJson
+      Description: Broch sign-in setup token (BROCH_SETUP_TOKEN). Enter it on the setup page to set up sign-in.
+      GenerateSecretString: { PasswordLength: 44, ExcludePunctuation: true }
 
   RegistryPasswordSecret:
     Type: AWS::SecretsManager::Secret
@@ -1013,8 +867,8 @@ Resources:
     Properties:
       GroupId: !Ref DbServerSecurityGroupId
       IpProtocol: tcp
-      FromPort: 5432
-      ToPort: 5432
+      FromPort: !Ref DbServerPort
+      ToPort: !Ref DbServerPort
       SourceSecurityGroupId: !Ref InstanceSecurityGroup
       Description: !Sub "Postgres from ${AWS::StackName} Broch instance"
 
@@ -1063,34 +917,114 @@ Resources:
       # different CA, for no verification gain. When AWS adds a region or CA generation, refresh the
       # bundle (see build.sh).
 
-  # ── On-box Postgres data volume (DatabaseMode=Local) ─────────────────────────
-  # A dedicated, encrypted EBS gp3 volume that holds the bundled Postgres data (mounted at
-  # /var/lib/docker/volumes so the named volume lives on it). It is a SEPARATE resource from the
-  # instance -- DeletionPolicy/UpdateReplacePolicy=Snapshot -- so the data is preserved across an
-  # instance stop/start and snapshotted (never silently wiped) on stack delete. Recreate a new
-  # instance via delete + redeploy, NOT an in-place replacement update (the new instance cannot attach
-  # a volume the still-present old one holds). The AWS analog of
-  # the azure-vm dedicated data disk. Created in DataVolumeAz (must equal InstanceSubnetId's AZ) and
-  # attached AT LAUNCH via the instance's Volumes property below (NOT a separate VolumeAttachment,
-  # which would deadlock against the instance's CreationPolicy health-signal). "You own EBS
-  # snapshots" — there are NO automated backups/PITR here (use NewServer/RDS for managed backups).
+  # ── Data volume (every database mode) ────────────────────────────────────────
+  # A dedicated, encrypted EBS gp3 volume mounted at /var/lib/docker/volumes, so the named volumes live
+  # on it: Caddy's certificates and ACME account in every mode, so a replaced instance still serves
+  # while issuance is unavailable, and the bundled Postgres data in Local mode. It is a SEPARATE
+  # resource from the instance -- DeletionPolicy/UpdateReplacePolicy=Snapshot -- so the data is preserved
+  # across an instance stop/start and snapshotted (never silently wiped) on stack delete. An update that
+  # replaces the instance needs the volume detached first (the new instance cannot attach a volume the
+  # still-present old one holds): the README's Recovering section stops the old instance, detaches the
+  # volume and frees the Elastic IP.
+  # The AWS analog of the azure-vm dedicated data disk. Created in DataVolumeAz (must equal
+  # InstanceSubnetId's AZ) and attached AT LAUNCH via the instance's Volumes property below (NOT a
+  # separate VolumeAttachment, which would deadlock against the instance's CreationPolicy health-signal).
+  # In Local mode "you own EBS snapshots" — there are NO automated backups/PITR here (use NewServer/RDS
+  # for managed backups).
+  # A stack update that changes DataVolumeAz or DataVolumeSnapshotId would replace this volume with a new
+  # one (empty, or the snapshot's), keeping the old one only as a snapshot: in Local mode Broch would
+  # then start on an empty database. DataVolumeGuard refuses that update before the volume is touched
+  # (DependsOn below).
   DataVolume:
     Type: AWS::EC2::Volume
-    Condition: IsLocal
+    DependsOn: DataVolumeGuard
     DeletionPolicy: Snapshot
     UpdateReplacePolicy: Snapshot
     Properties:
       AvailabilityZone: !Ref DataVolumeAz
-      Size: !Ref DataVolumeSize
+      # Other modes hold only Caddy's state, so they get a small volume whatever DataVolumeSize says.
+      Size: !If [IsLocal, !Ref DataVolumeSize, 4]
       # Restore path: boot's blkid check finds the snapshot's filesystem and mounts it without mkfs.
       SnapshotId: !If [HasDataVolumeSnapshot, !Ref DataVolumeSnapshotId, !Ref "AWS::NoValue"]
       VolumeType: gp3
       Encrypted: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-data" }
-        - { Key: broch:role, Value: local-postgres-data }
+        - { Key: broch:role, Value: docker-volumes }
 
-  # ── IAM: instance role (Route 53 DNS-01, read its secrets, SSM break-glass) ──
+  # The data volume's zone and snapshot are fixed for the stack's life. The guard records them in its
+  # physical id when the stack is created, and fails an update that asks for others. It compares the
+  # request with that id, not with the old properties, so the rollback of a refused update (which asks
+  # for the values the id holds) succeeds. To move zones or restore a snapshot, create a new stack.
+  # Its Create records the values it is given, before the volume exists (DependsOn), so it guards every
+  # stack created from a template that has it. A stack that gains the guard in an update gets a Create
+  # too, which records what that update asks for and refuses nothing. For the same reason keep the
+  # guard's logical id and this function's ARN unchanged (no rename of either, no FunctionName): a guard
+  # that is renamed, or whose ServiceToken changes, is replaced, and its new Create would do the same.
+  DataVolumeGuardFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      # Its code calls no AWS API: the role's basic execution (logs) is all it uses.
+      Role: !GetAtt InstanceRunningGateRole.Arn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          import json
+          import urllib.request
+
+          PREFIX = "data-volume|"
+          REFUSED = ("DataVolumeAz and DataVolumeSnapshotId cannot change on a stack update: the update "
+                     "would replace the data volume with a new one and keep the old one only as a "
+                     "snapshot (in Local mode, Broch would start on an empty database). The data "
+                     "volume was not touched. To move to another Availability Zone or restore a "
+                     "snapshot, create a new stack (README, Teardown).")
+
+
+          def respond(event, status, reason, physical_id):
+              body = {"Status": status, "Reason": reason, "PhysicalResourceId": physical_id,
+                      "StackId": event["StackId"], "RequestId": event["RequestId"],
+                      "LogicalResourceId": event["LogicalResourceId"]}
+              request = urllib.request.Request(
+                  event["ResponseURL"], data=json.dumps(body).encode("utf-8"),
+                  headers={"Content-Type": ""}, method="PUT")
+              with urllib.request.urlopen(request, timeout=10):
+                  pass
+
+
+          def decide(event):
+              current = event.get("PhysicalResourceId")
+              if event["RequestType"] == "Delete":
+                  return "SUCCESS", "Guard removed", current
+              props = event["ResourceProperties"]
+              wanted = PREFIX + props["AvailabilityZone"] + "|" + (props.get("SnapshotId") or "")
+              # A failed create leaves a placeholder id, which records nothing to keep.
+              if event["RequestType"] == "Update" and (current or "").startswith(PREFIX) and wanted != current:
+                  return "FAILED", REFUSED, current
+              return "SUCCESS", "Data volume zone and snapshot recorded", wanted
+
+
+          def handler(event, context):
+              # Answer on any error in the decision, so CloudFormation need not wait out ServiceTimeout: an
+              # error fails a create or update (the volume is untouched) and never blocks a delete.
+              try:
+                  status, reason, physical_id = decide(event)
+              except Exception as error:
+                  status = "SUCCESS" if event.get("RequestType") == "Delete" else "FAILED"
+                  reason = "Data volume guard error: " + str(error)[:300]
+                  physical_id = event.get("PhysicalResourceId") or "data-volume-guard-error"
+              respond(event, status, reason, physical_id)
+
+  DataVolumeGuard:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt DataVolumeGuardFunction.Arn
+      ServiceTimeout: 60
+      AvailabilityZone: !Ref DataVolumeAz
+      SnapshotId: !Ref DataVolumeSnapshotId
+
+  # ── IAM: instance role (Route 53 DNS-01, read its secrets, ExistingServer's one delete, SSM break-glass) ──
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -1100,11 +1034,6 @@ Resources:
           - Effect: Allow
             Principal: { Service: ec2.amazonaws.com }
             Action: sts:AssumeRole
-      # A stable handle for a customer KMS key policy written BEFORE the deploy (README, BYO
-      # certificate secrets): it matches aws:PrincipalTag/broch-stack, because the role's generated
-      # name shortens the stack name past a length. Tags update in place (no role replacement).
-      Tags:
-        - { Key: broch-stack, Value: !Ref AWS::StackName }
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
       Policies:
@@ -1120,8 +1049,11 @@ Resources:
                 # Read+write the TXT challenge records, scoped to THIS zone only — so a compromised
                 # instance can't enumerate or read record sets in other zones on a shared account.
                 - Effect: Allow
-                  Action: [route53:ChangeResourceRecordSets, route53:ListResourceRecordSets]
-                  Resource: !Sub "arn:aws:route53:::hostedzone/${HostedZoneId}"
+                  Action: [route53:ChangeResourceRecordSets, route53:ListResourceRecordSets, route53:GetHostedZone]
+                  # With DnsSubzone=Create, the zone the stack created; never the customer's parent zone.
+                  Resource: !Sub
+                    - "arn:aws:route53:::hostedzone/${ZoneId}"
+                    - ZoneId: !If [CreatesSubzone, !Ref BrochSubzone, !Ref HostedZoneId]
                 # ListHostedZones(ByName) and GetChange don't support resource-level scoping in
                 # Route 53 (account-wide by design); they expose only zone names/ids and change
                 # status, not record contents.
@@ -1149,35 +1081,17 @@ Resources:
                 Resource: !Sub
                   - "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-${Salt}/broch-*"
                   - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
-        # Byo from the customer's own Secrets Manager secrets (TlsCertificateSecretArn /
-        # TlsCertificateKeySecretArn): read exactly those ARNs, nothing else of theirs. The default
-        # aws/secretsmanager key needs no grant. A customer-managed key (TlsSecretsKmsKeyArn) gets
-        # kms:Decrypt on exactly that key, and only when Secrets Manager calls it on the role's behalf.
-        # ViaService names the KEY's region (field 4 of its ARN): a KMS key is regional, so a secret
-        # encrypted with it lives there, which is not always the stack's region.
-        - !If
-          - ReadCustomerTlsSecret
-          - PolicyName: read-byo-certificate-secrets
-            PolicyDocument:
-              Version: "2012-10-17"
-              Statement:
+              # ExistingServer: the first boot deletes the database admin password once the carve is
+              # done (render-secrets.sh), so no container on the instance can read it afterwards. Only
+              # that one secret ("-??????" is the suffix Secrets Manager appends to its ARN).
+              - !If
+                - IsExistingServer
                 - Effect: Allow
-                  Action: secretsmanager:GetSecretValue
-                  Resource:
-                    - !If [ReadTlsCertificateSecretArn, !Ref TlsCertificateSecretArn, !Ref AWS::NoValue]
-                    - !If [ReadTlsCertificateKeySecretArn, !Ref TlsCertificateKeySecretArn, !Ref AWS::NoValue]
-                - !If
-                  - DecryptCustomerTlsSecret
-                  - Effect: Allow
-                    Action: kms:Decrypt
-                    Resource: !Ref TlsSecretsKmsKeyArn
-                    Condition:
-                      StringEquals:
-                        kms:ViaService: !Sub
-                          - "secretsmanager.${KeyRegion}.${AWS::URLSuffix}"
-                          - KeyRegion: !Select [3, !Split [":", !Ref TlsSecretsKmsKeyArn]]
-                  - !Ref AWS::NoValue
-          - !Ref AWS::NoValue
+                  Action: secretsmanager:DeleteSecret
+                  Resource: !Sub
+                    - "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-${Salt}/broch-db-admin-password-??????"
+                    - Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
+                - !Ref AWS::NoValue
         - PolicyName: cfn-helpers
           PolicyDocument:
             Version: "2012-10-17"
@@ -1288,6 +1202,10 @@ Resources:
                                     "RootVolumeType", "RootVolumeEncrypted")
               replacing = (event["RequestType"] == "Update" and
                            any(props[name] != old_props.get(name) for name in replacement_fields))
+              # Only a root disk change leaves the old and new instances looking alike. When the image
+              # or subnet changed they tell them apart, and a rollback may be returning to old_id.
+              look_alike = (props["ImageId"] == old_props.get("ImageId") and
+                            props["SubnetId"] == old_props.get("SubnetId"))
               ec2 = boto3.client("ec2")
               deadline = time.monotonic() + min(870, context.get_remaining_time_in_millis() / 1000 - 15)
               running_since = None
@@ -1298,12 +1216,14 @@ Resources:
                           {"Name": "tag:aws:cloudformation:stack-id", "Values": [event["StackId"]]},
                           {"Name": "tag:aws:cloudformation:logical-id", "Values": ["Instance"]},
                       ])["Reservations"]
+                      # State first: a terminated instance has no SubnetId, and EC2 keeps listing it
+                      # for about an hour, so a retry after a failed replacement sees one.
                       matches = [instance for reservation in reservations
                                  for instance in reservation["Instances"]
-                                 if instance["ImageId"] == props["ImageId"] and
+                                 if instance["State"]["Name"] not in ("shutting-down", "terminated") and
+                                 instance["ImageId"] == props["ImageId"] and
                                  instance["SubnetId"] == props["SubnetId"] and
-                                 instance["State"]["Name"] not in ("shutting-down", "terminated") and
-                                 (not replacing or instance["InstanceId"] != old_id)]
+                                 not (replacing and look_alike and instance["InstanceId"] == old_id)]
                       if matches:
                           instance = max(matches, key=lambda item: item["LaunchTime"])
                           instance_id = instance["InstanceId"]
@@ -1311,6 +1231,11 @@ Resources:
                           if instance_id != seen_id:
                               seen_id = instance_id
                               running_since = None
+                          # A rollback to the instance the README's rebuild stopped: answer now, since
+                          # it will not start by itself. A newly launched instance is never stopped.
+                          if replacing and state == "stopped":
+                              respond(event, context, "SUCCESS", "Returning to a stopped instance", instance_id)
+                              return
                           if state == "running":
                               # A failed Create can leave a placeholder PhysicalResourceId.
                               # Always discover the current instance before returning its ID.
@@ -1335,22 +1260,34 @@ Resources:
 
   InstanceRunningGate:
     Type: AWS::CloudFormation::CustomResource
+    # After the guard in every mode (its Prerequisite reaches DataVolume only in Local mode): a refused
+    # update then fails at once instead of the gate waiting out its timeout for an instance that the
+    # refusal keeps from launching.
+    DependsOn: DataVolumeGuard
     Properties:
       ServiceToken: !GetAtt InstanceRunningGateFunction.Arn
       ServiceTimeout: 960
       # Start after the mode-specific launch prerequisite, without depending on
       # Instance CREATE_COMPLETE (which is held by its health CreationPolicy).
       ProfileReady: !Ref InstanceProfile
-      Prerequisite: !If [IsNewServer, !Ref BrochDB, !If [IsLocal, !Ref DataVolume, ""]]
+      Prerequisite: !If [IsNewServer, !Ref BrochDB, !Ref DataVolume]
+      # Changing the root disk below needs the gate changed with it: alone, the gate cannot tell a
+      # rollback from a forward update, and a launch that fails before it moves ends in
+      # UPDATE_ROLLBACK_FAILED.
       ImageId: !Ref UbuntuAmi
       SubnetId: !Ref InstanceSubnetId
       RootVolumeSize: 30
       RootVolumeType: gp3
       RootVolumeEncrypted: true
 
-  # Keep CloudFormation as the attachment owner so stack updates and rollbacks
-  # retain the association. The gate returns the running instance ID as a
-  # custom-resource attribute. Ref Instance here would wait for its health
+  # Keep CloudFormation as the attachment owner so stack updates retain the
+  # association. Rolling back a replacement may not: InstanceId replaces this
+  # resource, so a rollback deletes a new association and does not make the old one
+  # again, and the old instance does not hold the address (README, "If the update
+  # fails"). An address left on a recovery's hand-made association has failed this
+  # resource in both directions, so the README's rebuild frees the address first.
+  # The gate returns the running instance ID (in a rollback, possibly a stopped one)
+  # as a custom-resource attribute. Ref Instance here would wait for its health
   # CreationPolicy, but first boot itself waits for this association.
   ElasticIpAssociation:
     Type: AWS::EC2::EIPAssociation
@@ -1358,16 +1295,36 @@ Resources:
       AllocationId: !If [CreateElasticIp, !GetAtt ElasticIp.AllocationId, !Ref ElasticIpAllocationId]
       InstanceId: !GetAtt InstanceRunningGate.InstanceId
 
+  # DnsSubzone=Create: the Broch host's own public zone. The customer delegates it from the parent
+  # zone with the NS records in the SubzoneNameServers output. Deleted with the stack, and replaced
+  # when ShareSubdomain or DnsZone changes (the default policies, written out). With Auto it holds the
+  # stack's A records and Caddy's short-lived TXT challenges; with Manual, the operator's A records,
+  # which they must delete first (Route 53 refuses to delete a zone with records: HostedZoneNotEmpty).
+  # Once the zone is gone, the parent's NS records for it dangle and must be removed: a dangling
+  # delegation to a cloud DNS service can be taken over (README, "A Route 53 zone for Broch only").
+  BrochSubzone:
+    Type: AWS::Route53::HostedZone
+    Condition: CreatesSubzone
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Name: !Sub "${ShareSubdomain}.${DnsZone}"
+      HostedZoneConfig:
+        # Route 53 caps the comment at 256 characters; a stack name is at most 128.
+        Comment: !Sub "Broch subzone for stack ${AWS::StackName}; delegate it with NS records."
+      HostedZoneTags:
+        - { Key: "broch:stack", Value: !Ref AWS::StackName }
+
   # apex + wildcard A records: only when Route 53 owns the domain AND DnsAutoRecords=Auto.
-  # Off-Route53 providers (Cloudflare/GCP/DO) host their own zone -- their A records come from
-  # caddy-dynamicdns (Auto, not Byo) or the customer (Manual / Byo). DnsAutoRecords=Manual skips these even on Route 53, so an operator
+  # Cloudflare hosts its own zone -- its A records come from caddy-dynamicdns (Auto) or the
+  # customer (Manual). DnsAutoRecords=Manual skips these even on Route 53, so an operator
   # fronting the instance with an ALB/NAT can point DNS at that front-end instead.
   ApexRecord:
     Type: AWS::Route53::RecordSet
     Condition: IsRoute53AutoRecords
     Properties:
-      HostedZoneId: !Ref HostedZoneId
-      Name: !If [HasShareSubdomain, !Sub "${ShareSubdomain}.${DnsZone}.", !Sub "${DnsZone}."]
+      HostedZoneId: !If [CreatesSubzone, !Ref BrochSubzone, !Ref HostedZoneId]
+      Name: !Sub "${ShareSubdomain}.${DnsZone}."
       Type: A
       TTL: "60"
       ResourceRecords: [!If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]]
@@ -1376,8 +1333,8 @@ Resources:
     Type: AWS::Route53::RecordSet
     Condition: IsRoute53AutoRecords
     Properties:
-      HostedZoneId: !Ref HostedZoneId
-      Name: !If [HasShareSubdomain, !Sub "*.${ShareSubdomain}.${DnsZone}.", !Sub "*.${DnsZone}."]
+      HostedZoneId: !If [CreatesSubzone, !Ref BrochSubzone, !Ref HostedZoneId]
+      Name: !Sub "*.${ShareSubdomain}.${DnsZone}."
       Type: A
       TTL: "60"
       ResourceRecords: [!If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]]
@@ -1387,10 +1344,10 @@ Resources:
   # trivy:ignore:AWS-0028
   Instance:
     Type: AWS::EC2::Instance
-    # cfn-init writes the large boot assets (compose + the CertMode-selected Caddyfile +
+    # cfn-init writes the large boot assets (compose + the managed Caddyfile +
     # render-secrets.sh) at boot from template metadata -- which is staged in S3 with the
-    # template and has no size limit -- instead of UserData, which EC2 hard-caps at 25,600
-    # bytes base64-encoded (19,200 bytes raw). build.sh substitutes the same base64 blobs into
+    # template and has no size limit -- instead of UserData, which EC2 caps at 16,384 raw
+    # bytes (21,848 base64-encoded). build.sh substitutes the same base64 blobs into
     # the placeholders below; they are just relocated from UserData's write_files to here.
     # CreationPolicy: the stack does NOT reach CREATE_COMPLETE until cfn-signal fires from the
     # end of runcmd. Without it, `aws cloudformation deploy` returns the moment the EC2 instance
@@ -1402,9 +1359,11 @@ Resources:
       ResourceSignal:
         Count: 1
         # PT25M, not PT20M: on a cold t4g the serial pre-health work (apt+docker install, cfn-init,
-        # AWS CLI install, ExistingServer psql-client + carve, cold image pull) can run ~6-10 min
-        # BEFORE the up-to-600s health wait even starts, so 20 min left too little margin and could
-        # roll back an instance that was about to go healthy.
+        # AWS CLI install, psql-client + NewServer's role or ExistingServer's carve, cold image pull) can
+        # run ~6-10 min, plus waits on the apt lock and the database (2 min each, up to 6 min for
+        # NewServer), BEFORE the up-to-600s health wait even starts, so 20 min left too little margin and
+        # could roll back an instance that was about to go healthy. All of those at their limit at once
+        # would not fit even so.
         Timeout: PT25M
     Metadata:
       # The one key cfn-hup watches (/etc/cfn/hooks.conf). A BrochVersion stack update changes only
@@ -1423,10 +1382,10 @@ Resources:
               mode: "000644"
               owner: root
               group: root
-            # CertMode picks the Caddyfile: Auto (ACME DNS-01, imports tls.caddy) or
-            # Byo (static cert from /opt/broch/certs, no ACME). Both embedded by build.sh.
+            # The managed Caddyfile (ACME DNS-01, imports tls.caddy), byte-identical in the
+            # with-postgres and with-postgres-external dirs; build.sh embeds the latter's.
             /opt/broch/Caddyfile:
-              content: !If [IsByoCert, "__CADDYFILE_BYO_B64__", "__CADDYFILE_AUTO_B64__"]
+              content: "__CADDYFILE_B64__"
               encoding: base64
               mode: "000644"
               owner: root
@@ -1444,9 +1403,9 @@ Resources:
               group: root
             # First boot waits for CloudFormation's ElasticIpAssociation BEFORE render-secrets.sh
             # (the ExistingServer carve) and broch's first database connection. The instance
-            # never associates the address itself; that would race CloudFormation and prevent
-            # reliable rollback. InstanceRunningGate waits until EC2 reports running before
-            # CloudFormation attempts the association. A mismatched BYO address or an address
+            # never associates the address itself; that would race CloudFormation.
+            # InstanceRunningGate waits until EC2 reports running (or, in a rollback,
+            # finds the stopped old instance) before CloudFormation attempts the association. A mismatched BYO address or an address
             # held outside this stack fails boot. Shell vars are unbraced (Fn::Sub).
             /opt/broch/wait-eip.sh:
               mode: "000700"
@@ -1628,140 +1587,8 @@ Resources:
                 RestartSec=30
                 [Install]
                 WantedBy=multi-user.target
-            # CertMode=Byo: installs the certificate pair into /opt/broch/certs (the Byo Caddyfile's tls
-            # line reads it) and reloads Caddy when it is running. render-secrets.sh runs it at first
-            # boot, where a failure stops the boot, and then starts broch-tls-refresh.timer, which reruns
-            # it hourly, so a renewal reaches Caddy with no stack or instance change: a new value put into
-            # the customer's secret, or a TlsCertificate/TlsCertificateKey stack update (which rewrites
-            # the stack's own secrets in place). It never installs a key that doesn't match the chain's first
-            # certificate, so the two secrets can be updated one after the other: until they match, the
-            # installed pair keeps serving. Unchanged content: no reload. Installing writes
-            # /opt/broch/.tls-reload-pending first; every run that finds it (after fetching, checking and
-            # installing a newer pair, or on its way out of a failure, there only if the installed pair
-            # still matches) reloads, so a failed reload is
-            # retried hourly without ever blocking a newer certificate. A successful reload (or Caddy not
-            # running, which reads the files when it starts) clears it. Each source is a secret ARN, whose
-            # fourth field is its region. Logs go to the journal as broch-tls: the unit sets
-            # BROCH_TLS_UNIT=1 and SyslogIdentifier, and every other caller (cloud-init at first boot, a
-            # manual run) gets logger. INVOCATION_ID can't tell them apart: cloud-init's own unit sets it
-            # too. Shell vars are unbraced (Fn::Sub).
-            /opt/broch/tls-refresh.sh:
-              mode: "000700"
-              owner: root
-              group: root
-              content: !Sub
-                - |
-                  #!/bin/bash
-                  set -euo pipefail
-                  cert_id='${CertId}'
-                  key_id='${KeyId}'
-                  certs=/opt/broch/certs
-                  pending=/opt/broch/.tls-reload-pending
-                  log() { echo "broch-tls: $*" >&2; [ "$(printenv BROCH_TLS_UNIT)" = 1 ] || logger -t broch-tls -- "$*" 2>/dev/null || true; }
-                  if [ -z "$cert_id" ] || [ -z "$key_id" ]; then log "CertMode is not Byo; nothing to install"; exit 0; fi
-                  # Caddy reads the files when it starts, so with Caddy not running there is nothing to reload.
-                  # --force: the Caddyfile is unchanged, and without it Caddy keeps the old certificate.
-                  reload() {
-                    if [ -z "$(cd /opt/broch && docker compose ps -q caddy 2>/dev/null)" ]; then rm -f "$pending"; return 0; fi
-                    log "reloading Caddy"
-                    if (cd /opt/broch && docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --force); then
-                      rm -f "$pending"
-                      log "Caddy reloaded with the installed certificate"
-                      return 0
-                    fi
-                    log "Caddy did not reload; it serves the old certificate until a later run (hourly) reloads it or Caddy restarts"
-                    return 1
-                  }
-                  # pubkeys_match CHAIN KEY: the key belongs to the chain's first certificate. -passin pass:
-                  # (an empty passphrase): an encrypted key fails instead of prompting.
-                  pubkeys_match() {
-                    local cert_pub key_pub
-                    cert_pub=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null) || return 1
-                    key_pub=$(openssl pkey -in "$2" -passin pass: -pubout 2>/dev/null) || return 1
-                    [ "$cert_pub" = "$key_pub" ]
-                  }
-                  # fail MESSAGE: stop, but first retry a reload a previous run still owes, so a secret that
-                  # can't be read right now doesn't also hold that back. Only when the INSTALLED pair still
-                  # matches: a run interrupted between its two mv calls leaves a new key beside the old chain,
-                  # which Caddy must not load (the next run that can fetch the pair reinstalls both).
-                  fail() {
-                    log "$1"
-                    if [ -e "$pending" ]; then
-                      if pubkeys_match "$certs/fullchain.pem" "$certs/privkey.pem"; then
-                        reload || true
-                      else
-                        log "the installed key does not match the installed chain (an interrupted install); not reloading Caddy until a run installs a matching pair"
-                      fi
-                    fi
-                    exit 1
-                  }
-                  # fetch ARN FILE: the secret's text value. `--output text` prints None for a secret with no
-                  # SecretString (a binary secret), which no PEM or base64 PEM can be.
-                  fetch() {
-                    /usr/local/bin/aws --region "$(printf '%s' "$1" | cut -d: -f4)" secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text > "$2" || fail "could not read the secret $1"
-                    if [ "$(tr -d '\r\n' < "$2")" = None ]; then fail "the secret $1 has no text value (a binary secret); store the PEM as a text secret, for example --secret-string file://fullchain.pem"; fi
-                  }
-                  # PEM text as stored in a secret you create, or base64 PEM (the inline parameters' form).
-                  pem() { if grep -q -e '-----BEGIN' "$1"; then cat "$1"; else base64 -d "$1"; fi; }
-                  umask 077
-                  mkdir -p "$certs"
-                  # Staged beside certs/ (same filesystem, so mv is a rename) and outside the directory Caddy mounts.
-                  new=$(mktemp -d /opt/broch/.tls-new.XXXXXX)
-                  trap 'rm -rf "$new"' EXIT
-                  fetch "$cert_id" "$new/chain.raw"
-                  fetch "$key_id" "$new/key.raw"
-                  pem "$new/chain.raw" > "$new/fullchain.pem" || fail "the certificate chain secret is neither PEM nor base64 PEM"
-                  pem "$new/key.raw" > "$new/privkey.pem" || fail "the private key secret is neither PEM nor base64 PEM"
-                  openssl x509 -in "$new/fullchain.pem" -noout 2>/dev/null || fail "the certificate chain does not start with a PEM certificate"
-                  openssl pkey -in "$new/privkey.pem" -passin pass: -noout 2>/dev/null || fail "the private key is not an unencrypted PEM private key (remove its passphrase first)"
-                  pubkeys_match "$new/fullchain.pem" "$new/privkey.pem" || fail "the private key does not match the chain's first certificate; keeping the installed pair (when renewing, update both secrets)"
-                  if cmp -s "$new/fullchain.pem" "$certs/fullchain.pem" && cmp -s "$new/privkey.pem" "$certs/privkey.pem"; then
-                    if [ -e "$pending" ]; then log "a previous run installed this certificate but Caddy has not loaded it; retrying the reload"; fi
-                  else
-                    chmod 0644 "$new/fullchain.pem"
-                    chmod 0600 "$new/privkey.pem"
-                    # Mark the reload as owed BEFORE the new files land, so no failure path can lose it.
-                    : > "$pending"
-                    mv -f "$new/privkey.pem" "$certs/privkey.pem"
-                    mv -f "$new/fullchain.pem" "$certs/fullchain.pem"
-                    log "installed the certificate ($(openssl x509 -in "$certs/fullchain.pem" -noout -subject -enddate | tr '\n' ' '))"
-                  fi
-                  if [ -e "$pending" ]; then reload || exit 1; fi
-                - CertId: !If [ReadTlsCertificateSecretArn, !Ref TlsCertificateSecretArn, !If [CreateTlsCertSecret, !Ref TlsCertSecret, ""]]
-                  KeyId: !If [ReadTlsCertificateKeySecretArn, !Ref TlsCertificateKeySecretArn, !If [CreateTlsKeySecret, !Ref TlsKeySecret, ""]]
-            /etc/systemd/system/broch-tls-refresh.service:
-              mode: "000644"
-              owner: root
-              group: root
-              content: |
-                [Unit]
-                Description=Install a renewed bring-your-own certificate from Secrets Manager (CertMode=Byo)
-                After=broch.service
-                [Service]
-                Type=oneshot
-                # A oneshot has no start timeout by default: a hung AWS CLI or docker call would otherwise
-                # block every later run of the timer.
-                TimeoutStartSec=10min
-                SyslogIdentifier=broch-tls
-                # Tells tls-refresh.sh its stderr already reaches the journal as broch-tls (no logger copy).
-                Environment=BROCH_TLS_UNIT=1
-                ExecStart=/bin/bash /opt/broch/tls-refresh.sh
-            # Enabled by render-secrets.sh for CertMode=Byo only.
-            /etc/systemd/system/broch-tls-refresh.timer:
-              mode: "000644"
-              owner: root
-              group: root
-              content: |
-                [Unit]
-                Description=Check hourly for a renewed bring-your-own certificate (CertMode=Byo)
-                [Timer]
-                OnBootSec=10min
-                OnUnitActiveSec=1h
-                RandomizedDelaySec=5min
-                [Install]
-                WantedBy=timers.target
             # Boot-time secret hydration script. Relocated here from UserData's write_files:
-            # its ~170 lines pushed base64-encoded UserData past EC2's 25,600-byte hard cap
+            # its ~170 lines pushed UserData past EC2's 16,384-byte raw limit
             # (metadata has no such cap). Runcmd invokes it AFTER cfn-init writes it -- same
             # sequence point as before. Same Fn::Sub semantics as UserData, incl. the
             # dollar-brace-bang escapes; the substitution map carries the condition-derived
@@ -1781,9 +1608,11 @@ Resources:
                     # secrets comment in the template.
                     set -euo pipefail
                     env_file=/opt/broch/.env
-                    # certs/ is bind-mounted into the Caddy container; ensure it exists (empty in
-                    # Auto+Route53/Cloudflare, populated for Byo cert and GoogleCloudDns).
-                    mkdir -p /opt/broch/certs
+                    # The log directory .env's BROCH_LOG_VOLUME names (UserData), on the root disk, never on
+                    # the Local database volume: owned by the image's non-root user (UID 1654), so broch can
+                    # write it as that user too (it runs as root by default). Here, not in UserData, which is
+                    # near EC2's size cap. A failure only warns: Docker creates the directory itself (root-owned).
+                    install -d -m 0750 -o 1654 -g 1654 /var/log/broch || echo "WARN - could not create /var/log/broch; Docker will create it root-owned" >&2
                     # Caddy's TLS fragment (the tls {...} block the Caddyfile imports), selected per
                     # DnsProvider from the CANONICAL single source docker-compose/caddy-tls/*.caddy,
                     # which build.sh base64-embeds into the __TLS_*_B64__ placeholders below. Route53
@@ -1791,25 +1620,18 @@ Resources:
                     # 53 with its INSTANCE ROLE, not env keys). The propagation tuning lives in those
                     # fragments; scripts/check-caddy-dns-sync.py fails CI if any target drifts from
                     # them. base64 output is $/{-free, so it is safe inside this Fn::Sub UserData.
-                    case "${CertMode}" in
-                      Byo) printf '# BYO-cert mode: TLS is set in the Caddyfile; this fragment is unused.\n' > /opt/broch/tls.caddy ;;
-                      *)
-                        case "${DnsProvider}" in
-                          Cloudflare)     printf '%s' '__TLS_CLOUDFLARE_B64__'     | base64 -d > /opt/broch/tls.caddy ;;
-                          DigitalOcean)   printf '%s' '__TLS_DIGITALOCEAN_B64__'   | base64 -d > /opt/broch/tls.caddy ;;
-                          GoogleCloudDns) printf '%s' '__TLS_GOOGLECLOUDDNS_B64__' | base64 -d > /opt/broch/tls.caddy ;;
-                          *)              printf '%s' '__TLS_ROUTE53_B64__'         | base64 -d > /opt/broch/tls.caddy ;;
-                        esac
-                        ;;
+                    case "${DnsProvider}" in
+                      Cloudflare) printf '%s' '__TLS_CLOUDFLARE_B64__' | base64 -d > /opt/broch/tls.caddy ;;
+                      *)          printf '%s' '__TLS_ROUTE53_B64__'    | base64 -d > /opt/broch/tls.caddy ;;
                     esac
 
                     # Automatic apex + wildcard A records (DnsAutoRecords=Auto): render the caddy-dynamicdns
                     # block into /opt/broch/dynamic-dns.caddy so Caddy keeps them pointed at this instance's
                     # Elastic IP, reusing the same DnsProvider credential as tls.caddy. ip_source is broch:
                     # Caddy fetches the IP from broch's internal /internal/public-ip endpoint, which broch
-                    # seeds at deploy from this stack's Elastic IP (BROCH_PUBLIC_IP) and an admin can override
-                    # at runtime -- so the record points at the IP we KNOW, not one Caddy has to discover. SKIPPED
-                    # for Byo (no DNS credential), Manual (you own the records), and Route53 -- which already
+                    # seeds at deploy from this stack's Elastic IP (BROCH_PUBLIC_IP) -- so the record points at
+                    # the IP we KNOW, not one Caddy has to discover. broch answers only this local fetch. SKIPPED
+                    # for Manual (you own the records) and Route53 -- which already
                     # gets native apex+wildcard A records from the stack's AWS::Route53::RecordSet resources,
                     # so dynamic_dns would double-manage them. Always writes the file (empty when skipped)
                     # because the Caddyfile's global block imports it. The write zone is DnsZone normally, or
@@ -1818,18 +1640,19 @@ Resources:
                     # The suffix-strip needs shell brace expansion, which collides with Fn::Sub's dollar-brace,
                     # so those expansions are written with the Fn::Sub bang-escape (which renders back to a
                     # plain dollar-brace shell expansion) rather than a bare dollar-brace CFn ref.
-                    printf '# Automatic A-records disabled (DnsAutoRecords=Manual/Byo, or Route53 native records). Manage DNS yourself.\n' > /opt/broch/dynamic-dns.caddy
+                    printf '# Automatic A-records disabled (DnsAutoRecords=Manual, or Route53 native records). Manage DNS yourself.\n' > /opt/broch/dynamic-dns.caddy
                     # Best-effort: auto-DNS must NEVER abort render-secrets.sh -- a failure here would
                     # leave .env unhydrated and roll the whole stack back. The subshell inherits `set -e`,
                     # so any failure aborts IT (leaving the manual stub above intact), and `|| true` keeps
                     # the parent script going. Mirrors the azure-vm cloud-init "never block the deploy".
                     (
-                      if [ "${DnsAutoRecords}" = "Auto" ] && [ "${CertMode}" != "Byo" ] && [ "${DnsProvider}" != "Route53" ]; then
+                      if [ "${DnsAutoRecords}" = "Auto" ] && [ "${DnsProvider}" != "Route53" ]; then
                         zone='${DnsZone}'
                         sub='${ShareSubdomain}'
                         zone_name='${DnsZoneName}'
-                        # The public host tls.caddy serves / the URLs use, composed from DnsZone + share subdomain.
-                        if [ -z "$sub" ]; then host="$zone"; else host="$sub.$zone"; fi
+                        # The public host tls.caddy serves / the URLs use, composed from DnsZone + share subdomain
+                        # (never empty: its AllowedPattern refuses a blank ShareSubdomain).
+                        host="$sub.$zone"
                         # The zone auto-DNS WRITES into: DnsZone normally, but for a DELEGATED subdomain the real
                         # zone is a subdomain of DnsZone -- passed explicitly as DnsZoneName so we neither assume
                         # nor need a runtime SOA lookup. Resolves to the SAME zone the ACME/tls path uses, so a
@@ -1849,11 +1672,9 @@ Resources:
                           # Record labels = host relative to the write zone: @/* at the zone apex, else the leading
                           # label(s) + their wildcard. ${!host%.$write_zone} strips the zone suffix; equal = apex.
                           if [ "$host" = "$write_zone" ]; then apex='@'; star='*'; else rel="${!host%.$write_zone}"; apex="$rel"; star="*.$rel"; fi
-                          tail='\n\tdomains {\n\t\t%s %s %s\n\t}\n\tip_source simple_http http://broch:8080/internal/public-ip\n\tversions ipv4\n\tcheck_interval 5m\n}\n'
+                          tail='\n\tdomains {\n\t\t%s %s %s\n\t}\n\tip_source simple_http http://localhost:8080/internal/public-ip\n\tversions ipv4\n\tcheck_interval 5m\n}\n'
                           case "${DnsProvider}" in
                             Cloudflare)     printf "dynamic_dns {\n\tprovider cloudflare {env.CLOUDFLARE_API_TOKEN}$tail" "$write_zone" "$apex" "$star" > /opt/broch/dynamic-dns.caddy ;;
-                            DigitalOcean)   printf "dynamic_dns {\n\tprovider digitalocean {env.DO_AUTH_TOKEN}$tail" "$write_zone" "$apex" "$star" > /opt/broch/dynamic-dns.caddy ;;
-                            GoogleCloudDns) printf "dynamic_dns {\n\tprovider googleclouddns {\n\t\tgcp_project {env.GCP_PROJECT}\n\t}$tail" "$write_zone" "$apex" "$star" > /opt/broch/dynamic-dns.caddy ;;
                           esac
                         fi
                       fi
@@ -1867,6 +1688,48 @@ Resources:
                     # fatal: log the reason AND record it in /opt/broch/boot-fatal, which the runcmd health
                     # wait checks so the stack signals FAILURE at once instead of timing out ~10 minutes later.
                     fatal() { echo "FATAL: $*" >&2; printf '%s\n' "$*" >> /opt/broch/boot-fatal; exit 1; }
+
+                    # Developer Access (BROCH_ACCESS_DOMAIN in UserData's .env). The Rules refuse an equal
+                    # subdomain; one under or above the share subdomain (compared in lower case) would share
+                    # names with Broch's own host, so it stops the boot here.
+                    a="$(printf '%s' '${AccessSubdomain}' | tr 'A-Z' 'a-z')"
+                    if [ -n "$a" ]; then
+                      s="$(printf '%s' '${ShareSubdomain}' | tr 'A-Z' 'a-z')"
+                      case "$a" in "$s"|*".$s") fatal "AccessSubdomain '$a' must differ from ShareSubdomain '$s' and sit neither under nor above it" ;; esac
+                      case "$s" in *".$a") fatal "AccessSubdomain '$a' must differ from ShareSubdomain '$s' and sit neither under nor above it" ;; esac
+                      access_host="$a.$(printf '%s' '${DnsZone}' | tr 'A-Z' 'a-z')"
+                      # Broch's own cap, checked here so the boot fails with this message: 253 less a 63-character
+                      # endpoint name and its dot, so every <name>.<access host> is a DNS name.
+                      [ "${!#access_host}" -le 189 ] || fatal "the Access domain $access_host is longer than 189 characters, so some Access names under it would not be valid DNS names"
+                      # Caddy issues the Access certificate by DNS-01 with the one DNS credential, so its zone
+                      # must hold the Access domain too. A delegated Share-only zone cannot run Access here.
+                      if [ "${DnsProvider}" != "Route53" ] && [ -n '${DnsZoneName}' ]; then
+                        access_zone=$(printf '%s' '${DnsZoneName}' | tr 'A-Z' 'a-z')
+                        if [ "$access_host" != "$access_zone" ] && [ "${!access_host%.$access_zone}" = "$access_host" ]; then
+                          fatal "DnsZoneName does not contain the Access domain, so Caddy cannot issue its certificate; use a zone that holds both the Share and Access names, or leave AccessSubdomain blank (for your own Access certificate, deploy Docker Compose with-postgres-byo-cert)"
+                        fi
+                      fi
+                      if [ "${DnsProvider}" = "Route53" ]; then
+                        # HostedZoneId can identify a delegated Share zone even when DnsZoneName
+                        # is blank. Check its actual authority without granting writes elsewhere. A read
+                        # that keeps failing (throttling, a role not yet usable) gives no verdict, so it
+                        # warns and leaves Caddy to try the order instead of stopping Share's first boot.
+                        zone_read=
+                        for attempt in 1 2 3 4 5; do
+                          if access_zone=$(aws --region "${AWS::Region}" route53 get-hosted-zone --id '${HostedZoneId}' --query HostedZone.Name --output text); then zone_read=1; break; fi
+                          sleep 5
+                        done
+                        if [ -z "$zone_read" ]; then
+                          echo "WARN - could not read Route53 zone ${HostedZoneId} to check that it contains the Access domain; Caddy still tries to issue the Access certificate" >&2
+                        else
+                          access_zone=$(printf '%s' "$access_zone" | tr 'A-Z' 'a-z' | sed 's/\.$//')
+                          if [ "$access_host" != "$access_zone" ] && [ "${!access_host%.$access_zone}" = "$access_host" ]; then
+                            fatal "HostedZoneId does not contain the Access domain, so Caddy cannot issue its certificate; select a hosted zone that holds both the Share and Access names, or leave AccessSubdomain blank (for your own Access certificate, deploy Docker Compose with-postgres-byo-cert)"
+                          fi
+                        fi
+                      fi
+                    fi
+                    # End Developer Access authority validation.
 
                     # put KEY SECRET: append a secret to .env single-quoted, which docker compose takes literally
                     # (a '#', space, ';' or '$' in a password survives). A single quote, a line break or a trailing
@@ -1901,19 +1764,46 @@ Resources:
 
                     case "${DatabaseMode}" in
                       NewServer)
+                        # The RDS master (broch) only provisions: it gives the database to broch_app, the role
+                        # Broch runs as, which can migrate and read and write brochdb but cannot administer
+                        # other roles or databases. The master password is fetched only for this and is not
+                        # written to .env. Idempotent, so a replaced instance runs it again.
                         require_rds_ca
-                        db_pass="$(get "broch-db-password" | python3 -c 'import sys,json; print(json.load(sys.stdin)["password"])')"
+                        apt-get -o DPkg::Lock::Timeout=120 install -y postgresql-client
+                        master_pass="$(get "broch-db-password" | python3 -c 'import sys,json; print(json.load(sys.stdin)["password"])')"
+                        app_pass="$(get "broch-app-db-password")"
+                        role_failed() {
+                          fatal "could not give brochdb to broch_app on ${DbEndpoint} as the RDS master (the psql error is above). If the master password was changed outside the stack, set the password field of the secret broch-db-password to it; otherwise check that the instance reaches the database."
+                        }
+                        export PGPASSWORD="$master_pass" PGSSLMODE=verify-full PGSSLROOTCERT="$host_ca"
+                        for _ in $(seq 1 24); do pg_isready -q -h "${DbEndpoint}" && break; sleep 5; done
+                        BROCH_APP_PW="$app_pass" psql -v ON_ERROR_STOP=1 -h "${DbEndpoint}" -U broch -d postgres <<'SQL' || role_failed
+                    \getenv apppw BROCH_APP_PW
+                    SELECT 'CREATE ROLE broch_app LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'broch_app')\gexec
+                    ALTER ROLE broch_app LOGIN PASSWORD :'apppw';
+                    -- The RDS master is not a true superuser, so it must be a member of broch_app to give
+                    -- it the database. Idempotent: re-granting an existing membership is fine.
+                    GRANT broch_app TO CURRENT_USER;
+                    ALTER DATABASE brochdb OWNER TO broch_app;
+                    SQL
+                        psql -v ON_ERROR_STOP=1 -h "${DbEndpoint}" -U broch -d brochdb <<'SQL' || role_failed
+                    GRANT ALL ON SCHEMA public TO broch_app;
+                    ALTER SCHEMA public OWNER TO broch_app;
+                    SQL
+                        unset PGPASSWORD PGSSLMODE PGSSLROOTCERT
                         # Host is the RDS endpoint address itself, so it matches the certificate's name.
-                        printf "BROCH_DB_CONNECTION_STRING='Host=${DbEndpoint};Port=5432;Database=brochdb;Username=broch;Password=%s;SSL Mode=VerifyFull;Root Certificate=%s'\n" "$db_pass" "$ctr_ca" >> "$env_file"
+                        printf "BROCH_DB_CONNECTION_STRING='Host=${DbEndpoint};Port=5432;Database=brochdb;Username=broch_app;Password=%s;SSL Mode=VerifyFull;Root Certificate=%s'\n" "$app_pass" "$ctr_ca" >> "$env_file"
                         ;;
                       ExistingDatabase)
                         put BROCH_DB_CONNECTION_STRING broch-conn-string
                         ;;
                       ExistingServer)
-                        # Carve a brochdb + least-priv broch role onto the customer's existing server,
-                        # using the admin creds ONCE (not persisted to .env). Idempotent across reboots.
-                        apt-get install -y postgresql-client
-                        admin_pass="$(get "broch-db-admin-password")"
+                        # Carve a brochdb + least-priv broch role onto the customer's existing server with
+                        # the admin creds (never written to .env), then delete the admin password secret:
+                        # every container on this instance can reach the instance role, so a secret left in
+                        # place would stay readable by Broch and Caddy. Only the first instance's first boot
+                        # finds it; a replaced instance finds it gone and checks only that broch signs in.
+                        apt-get -o DPkg::Lock::Timeout=120 install -y postgresql-client
                         broch_pass="$(get "broch-role-password")"
                         # The carve sends the ADMIN password, so psql never runs in libpq's default
                         # 'prefer' mode (which silently falls back to plaintext). broch's own connection
@@ -1941,8 +1831,24 @@ Resources:
                         carve_failed() {
                           fatal "ExistingServer carve could not connect to ${DbServerHost}:${DbServerPort} or run its SQL (DbSslMode=${DbSslMode}, psql sslmode=$PGSSLMODE; the psql error is above). If it is a hostname mismatch (DbServerHost is an IP or your own CNAME/alias the certificate does not name): set DbServerHost to the name the certificate covers (the endpoint exactly as AWS shows it) -- VerifyFullSystemCa checks the hostname too and will not help. If it is an untrusted CA (the server is not RDS/Aurora): DbSslMode=VerifyFullSystemCa for a publicly trusted certificate (for example RDS Proxy; needs libpq 16+, i.e. the default Ubuntu 24.04 UbuntuAmi -- an older AMI override fails closed with 'root certificate file system does not exist'). DbSslMode=Require is only for a confirmed limitation you accept: it encrypts without authenticating the server. Otherwise check reachability (DbServerSecurityGroupId, routing) and the admin credentials."
                         }
-                        export PGPASSWORD="$admin_pass"
-                        psql -v ON_ERROR_STOP=1 -h "${DbServerHost}" -p "${DbServerPort}" -U "${DbAdminUsername}" -d postgres -v brochpw="$broch_pass" <<'SQL' || carve_failed
+                        admin_secret="${AWS::StackName}-${StackSalt}/broch-db-admin-password"
+                        read_err="$(mktemp)"
+                        if ! admin_pass="$(get "broch-db-admin-password" 2>"$read_err")"; then
+                          if ! grep -q ResourceNotFoundException "$read_err"; then
+                            cat "$read_err" >&2
+                            fatal "could not read secret broch-db-admin-password"
+                          fi
+                          rm -f "$read_err"
+                          echo "The database admin password secret was deleted after the first boot's carve; checking that broch signs in to brochdb" >&2
+                          export PGPASSWORD="$broch_pass"
+                          psql -X -v ON_ERROR_STOP=1 -h "${DbServerHost}" -p "${DbServerPort}" -U broch -d brochdb -Atc 'SELECT 1' >/dev/null \
+                            || fatal "broch could not sign in to brochdb on ${DbServerHost}:${DbServerPort} (DbSslMode=${DbSslMode}; the psql error is above). The first boot deleted the database admin password secret after its carve, so this instance does not carve: the broch role and brochdb must already be on this server. Check reachability (DbServerSecurityGroupId, routing) first. If the broch role's password no longer matches, set it as the server's administrator to the value of the secret broch-role-password (ALTER ROLE broch PASSWORD '...'), then rebuild the instance. If the role or brochdb is missing, rebuild again and re-create the secret $admin_secret with the administrator's password once the old instance is stopped (see the README): that boot carves and deletes it again. Another server needs a new stack."
+                        else
+                          # The stack's first instance, first boot: carve, then delete the secret.
+                          rm -f "$read_err"
+                          export PGPASSWORD="$admin_pass"
+                          BROCH_ROLE_PW="$broch_pass" psql -v ON_ERROR_STOP=1 -h "${DbServerHost}" -p "${DbServerPort}" -U "${DbAdminUsername}" -d postgres <<'SQL' || carve_failed
+                    \getenv brochpw BROCH_ROLE_PW
                     SELECT 'CREATE ROLE broch LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'broch')\gexec
                     ALTER ROLE broch LOGIN PASSWORD :'brochpw';
                     -- Managed Postgres (RDS, Cloud SQL, Azure Flexible Server, ...) runs the
@@ -1954,10 +1860,23 @@ Resources:
                     GRANT broch TO CURRENT_USER;
                     SELECT 'CREATE DATABASE brochdb OWNER broch' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'brochdb')\gexec
                     SQL
-                        psql -v ON_ERROR_STOP=1 -h "${DbServerHost}" -p "${DbServerPort}" -U "${DbAdminUsername}" -d brochdb <<'SQL' || carve_failed
+                          psql -v ON_ERROR_STOP=1 -h "${DbServerHost}" -p "${DbServerPort}" -U "${DbAdminUsername}" -d brochdb <<'SQL' || carve_failed
                     GRANT ALL ON SCHEMA public TO broch;
                     ALTER SCHEMA public OWNER TO broch;
                     SQL
+                          unset admin_pass
+                          # No recovery window: a secret scheduled for deletion still exists until it ends. The CLI
+                          # retries a call whose answer was lost, and that retry finds the secret already gone:
+                          # the end this step wants, so it is no failure.
+                          del_err="$(mktemp)"
+                          if ! aws --region "${AWS::Region}" secretsmanager delete-secret --secret-id "$admin_secret" --force-delete-without-recovery >/dev/null 2>"$del_err" \
+                              && ! grep -q ResourceNotFoundException "$del_err"; then
+                            cat "$del_err" >&2
+                            fatal "the carve is done, but the instance could not delete the secret $admin_secret (the error is above). Every container on the instance could read it, so the boot stops."
+                          fi
+                          rm -f "$del_err"
+                          echo "Deleted the database admin password secret $admin_secret after the carve" >&2
+                        fi
                         unset PGPASSWORD PGSSLMODE PGSSLROOTCERT
                         printf "BROCH_DB_CONNECTION_STRING='Host=${DbServerHost};Port=${DbServerPort};Database=brochdb;Username=broch;Password=%s;%s'\n" "$broch_pass" "$db_ssl" >> "$env_file"
                         ;;
@@ -1973,27 +1892,7 @@ Resources:
                     if [ "${HasCfToken}" = "true" ]; then
                       put CLOUDFLARE_API_TOKEN broch-cloudflare-token
                     fi
-                    if [ "${HasAuthSecret}" = "true" ]; then
-                      put AUTHENTICATION__CLIENTSECRET broch-auth-client-secret
-                    fi
-                    if [ "${IsByo}" = "true" ]; then
-                      # The certificate pair -> /opt/broch/certs (the Byo Caddyfile reads it; the private key
-                      # is 0600), from the stack's secrets or the customer's own (the *SecretArn parameters).
-                      # tls-refresh.sh refuses a key that doesn't match the chain; that stops the boot here.
-                      bash /opt/broch/tls-refresh.sh || fatal "could not install the bring-your-own certificate (the broch-tls line above says why)"
-                      # Then hourly, so a renewal needs no stack update. Started here, not from UserData, so
-                      # this feature added no UserData change (one would stop and start existing instances
-                      # on their next stack update). enable reloads unit files itself.
-                      systemctl enable --now broch-tls-refresh.timer || echo "WARN - broch-tls-refresh.timer did not start, so a renewed certificate is installed only when you run /opt/broch/tls-refresh.sh" >&2
-                    fi
-                    if [ "${DoTokenSet}" = "true" ]; then
-                      put DO_AUTH_TOKEN broch-do-token
-                    fi
-                    if [ "${GcpCredsSet}" = "true" ]; then
-                      # SA JSON read by Caddy via GOOGLE_APPLICATION_CREDENTIALS (set in .env).
-                      get "broch-gcp-creds" | base64 -d > /opt/broch/certs/gcp-sa.json
-                      chmod 0600 /opt/broch/certs/gcp-sa.json
-                    fi
+                    put BROCH_SETUP_TOKEN broch-setup-token
                     if [ "${HasRegistryPw}" = "true" ]; then
                       # --password-stdin via a shell variable: no token ever reaches argv,
                       # and a token containing quotes can't break the command.
@@ -2003,11 +1902,7 @@ Resources:
                     chmod 0600 "$env_file"
                   - DbEndpoint: !If [IsNewServer, !GetAtt BrochDB.Endpoint.Address, ""]
                     HasCfToken: !If [HasCloudflareToken, "true", "false"]
-                    HasAuthSecret: !If [HasAuthClientSecret, "true", "false"]
                     HasRegistryPw: !If [HasRegistryPassword, "true", "false"]
-                    IsByo: !If [IsByoCert, "true", "false"]
-                    DoTokenSet: !If [HasDoToken, "true", "false"]
-                    GcpCredsSet: !If [HasGcpCreds, "true", "false"]
                     # The stack incarnation UUID — MUST be the same expression the secret Names use.
                     StackSalt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
     Properties:
@@ -2019,17 +1914,14 @@ Resources:
       BlockDeviceMappings:
         - DeviceName: /dev/sda1
           Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true }
-      # DatabaseMode=Local: attach the dedicated on-box Postgres data volume AT LAUNCH (so it is
-      # present in UserData before Docker installs — a separate AWS::EC2::VolumeAttachment has no
-      # guaranteed ordering against first boot, and under the documented CreationPolicy semantics it
-      # would wait for the signal, deadlocking the boot-time mount).
-      # Requested as /dev/sdf; on nitro instances it surfaces as an NVMe device, resolved by volume-id
-      # in UserData. Absent (no attachment) for every other mode. The AWS analog of azure-vm's
-      # storageProfile dataDisks union().
-      Volumes: !If
-        - IsLocal
-        - - { VolumeId: !Ref DataVolume, Device: /dev/sdf }
-        - !Ref "AWS::NoValue"
+      # Attach the dedicated data volume AT LAUNCH (so it is present in UserData before Docker
+      # installs — a separate AWS::EC2::VolumeAttachment has no guaranteed ordering against first
+      # boot, and under the documented CreationPolicy semantics it would wait for the signal,
+      # deadlocking the boot-time mount). Requested as /dev/sdf; on nitro instances it surfaces as an
+      # NVMe device, resolved by volume-id in UserData. The AWS analog of azure-vm's storageProfile
+      # dataDisks.
+      Volumes:
+        - { VolumeId: !Ref DataVolume, Device: /dev/sdf }
       Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
       MetadataOptions:
         HttpEndpoint: enabled
@@ -2041,6 +1933,8 @@ Resources:
         # instance role via IMDS — at hop limit 1 the token PUT response is dropped
         # inside the container and wildcard issuance never completes. The host-side
         # boot script (which fetches secrets) is only 1 hop and is unaffected either way.
+        # Broch shares Caddy's network namespace, so it reaches the role too: that is why
+        # ExistingServer's first boot deletes the database admin password secret.
         HttpPutResponseHopLimit: 2
       UserData:
         Fn::Base64:
@@ -2060,14 +1954,14 @@ Resources:
               # NOTE: Ubuntu 24.04 ships NO 'awscli' apt package -- AWS CLI v2 is installed in runcmd.
               packages: [ca-certificates, curl, gnupg, python3-pip, unzip]
               write_files:
-                # docker-compose.yml, the CertMode-selected Caddyfile, AND render-secrets.sh are
-                # written by cfn-init from template metadata (too big for UserData's 25,600-byte cap) --
+                # docker-compose.yml, the managed Caddyfile, AND render-secrets.sh are
+                # written by cfn-init from template metadata (too big for UserData's 16,384-byte raw cap) --
                 # see the Instance Metadata block above. Only the small fragments stay inline below.
                 # tls.caddy (Caddy's per-provider TLS fragment) is generated at boot by
                 # render-secrets.sh -- it must be multi-line (Caddy rejects single-line blocks)
                 # and Route 53 needs a propagation wait, both awkward in a YAML block scalar.
                 # Only NON-secret values here. The secrets (master key, DB connection
-                # string / password, Cloudflare token, IdP client secret) are appended
+                # string / password, Cloudflare token, setup token) are appended
                 # at boot by render-secrets.sh, fetched from Secrets Manager via the
                 # instance role -- they are never written into UserData.
                 - path: /opt/broch/.env
@@ -2077,23 +1971,17 @@ Resources:
                     # BROCH_VERSION is added by /opt/broch/set-version.sh (cfn-init metadata), so a
                     # BrochVersion change is a metadata-only stack update applied in place by cfn-hup.
                     BROCH_IMAGE=${BrochImage}
+                    BROCH_LOG_VOLUME=/var/log/broch
                     BROCH_WILDCARD_HOSTNAME='${WildcardHostname}'
+                    # Developer Access domain (empty = off): compose fans it out to Caddy, access-cert and
+                    # broch; Caddy issues its certificate and access-cert copies it for broch.
+                    BROCH_ACCESS_DOMAIN='${AccessDomain}'
                     # Seed for broch's public-IP setting (compose maps it to API__PUBLICIP): this stack's
                     # Elastic IP, known here, so broch serves it to caddy-dynamicdns for the apex+wildcard
-                    # A records (auto-DNS points at the IP we KNOW, not one caddy discovers), and an admin
-                    # can override it at runtime in broch. Non-secret (it's published in DNS anyway).
+                    # A records (auto-DNS points at the IP we KNOW, not one caddy discovers, and broch
+                    # asks no outside service for it). Non-secret (it's published in DNS anyway).
                     BROCH_PUBLIC_IP='${PublicIpAddr}'
                     CADDY_ACME_EMAIL='${AcmeEmail}'
-                    GCP_PROJECT='${GcpProject}'
-                    GOOGLE_APPLICATION_CREDENTIALS='${GcpCredsPath}'
-                    AUTHENTICATION__PROVIDER='${AuthProvider}'
-                    AUTHENTICATION__CLIENTID='${AuthClientId}'
-                    AUTHENTICATION__ADMINROLES='${AuthAdminRoles}'
-                    AUTHENTICATION__DOMAIN='${AuthDomain}'
-                    AUTHENTICATION__TENANTID='${AuthTenantId}'
-                    AUTHENTICATION__INSTANCE='${AuthInstance}'
-                    AUTHENTICATION__AUTHORITY='${AuthAuthority}'
-                    AUTHENTICATION__AUDIENCE='${AuthAudience}'
                 - path: /etc/systemd/system/broch.service
                   permissions: "0644"
                   content: |
@@ -2101,11 +1989,11 @@ Resources:
                     Description=Broch (Docker Compose)
                     Requires=docker.service
                     After=docker.service
-                    # DatabaseMode=Local: do NOT start the stack until the data volume is mounted, so
-                    # Postgres can never initialise an empty database on the ephemeral root disk.
-                    # RequiresMountsFor waits for the mount; a Local-only ConditionPathIsMountPoint
-                    # drop-in (written by runcmd) additionally refuses to start when nothing is mounted
-                    # there. No-op for other modes (resolves to the always-active root mount; no drop-in).
+                    # Do NOT start the stack until the data volume is mounted, so Postgres can never
+                    # initialise an empty database, and Caddy can never start an empty certificate store,
+                    # on the ephemeral root disk. RequiresMountsFor waits for the mount; a
+                    # ConditionPathIsMountPoint drop-in (written by runcmd) additionally refuses to
+                    # start when nothing is mounted there.
                     RequiresMountsFor=/var/lib/docker/volumes
                     [Service]
                     Type=oneshot
@@ -2131,13 +2019,13 @@ Resources:
                     echo '/swapfile none swap sw 0 0' >> /etc/fstab
                   fi
                 - chmod 0600 /opt/broch/.env
-                # DatabaseMode=Local: attach-at-launch data volume holds the bundled Postgres. Mount it
-                # at /var/lib/docker/volumes BEFORE Docker installs, so the postgres_data named volume
-                # lives on it and is preserved across instance stop/start + a stack-delete snapshot. Gated on ${DatabaseMode} so it is a true
-                # no-op for the other modes, and so a MISSING volume in Local mode FAILS LOUD instead of
-                # silently putting the database on the ephemeral root disk. Format ONLY when blank (blkid).
+                # The attach-at-launch data volume holds Docker's named volumes. Mount it
+                # at /var/lib/docker/volumes BEFORE Docker installs, so the named volumes (Caddy's certificates
+                # and ACME account, and Local mode's postgres_data) live on it and are preserved across instance
+                # stop/start, an instance replacement and a stack-delete snapshot. A MISSING volume FAILS LOUD
+                # instead of silently putting them on the ephemeral root disk. Format ONLY when blank (blkid).
                 # Mirrors the azure-vm cloud-init data-disk block. Shell vars are written UNBRACED (bare
-                # dollar-name) so Fn::Sub leaves them; only DatabaseMode / DataVolumeId are CFN-substituted.
+                # dollar-name) so Fn::Sub leaves them; only DataVolumeId is CFN-substituted.
                 #
                 # cloud-init concatenates ALL runcmd items into ONE /bin/sh script, so a bare `exit` here
                 # would end it before cfn-signal and leave the stack waiting out its whole timeout. The
@@ -2145,20 +2033,17 @@ Resources:
                 # is recorded in /opt/broch/boot-fatal, so broch is not started and the health wait below
                 # signals FAILURE at once. (No runcmd item may `exit` or `set -e` for the same reason.)
                 - |
-                  if [ "${DatabaseMode}" = "Local" ]; then
                    (
                     # Fail-closed guards FIRST -- before anything below can `exit`. The
                     # ConditionPathIsMountPoint drop-in is the load-bearing barrier that keeps broch from
                     # starting against an unmounted (empty) /var/lib/docker/volumes on any REBOOT (runcmd
-                    # is first-boot only), so it MUST exist even if volume setup then fails. Local-ONLY:
-                    # for other modes the path is a plain root-fs dir, never a mount point, so the
-                    # condition would wrongly block broch forever.
+                    # is first-boot only), so it MUST exist even if volume setup then fails.
                     mkdir -p /etc/systemd/system/broch.service.d
                     printf '[Unit]\nConditionPathIsMountPoint=/var/lib/docker/volumes\n' > /etc/systemd/system/broch.service.d/10-require-data-mount.conf || { echo "FATAL: could not write broch mount guard" >&2; exit 1; }
                     # dockerd must ALSO wait for the mount: on a reboot the fstab `nofail` entry drops the
                     # mount's ordering before local-fs.target, so dockerd (after local-fs.target) could
                     # otherwise realise /var/lib/docker/volumes on the root disk BEFORE the data volume
-                    # mounts over it, putting the postgres named volume in the wrong place.
+                    # mounts over it, putting the named volumes in the wrong place.
                     mkdir -p /etc/systemd/system/docker.service.d
                     printf '[Unit]\nRequiresMountsFor=/var/lib/docker/volumes\n' > /etc/systemd/system/docker.service.d/10-require-data-mount.conf || { echo "FATAL: could not write docker mount-ordering drop-in" >&2; exit 1; }
                     # Resolve the device by VOLUME ID, never a hardcoded name: on nitro instances an EBS
@@ -2176,7 +2061,7 @@ Resources:
                       udevadm settle --timeout=30 2>/dev/null || true
                       sleep 2
                     done
-                    if [ -z "$DEV" ]; then echo "FATAL: DatabaseMode=Local but the data volume ($volid) never appeared" >&2; exit 1; fi
+                    if [ -z "$DEV" ]; then echo "FATAL: the data volume ($volid) never appeared" >&2; exit 1; fi
                     DISK="$(readlink -f "$DEV")"
                     udevadm settle --timeout=30 2>/dev/null || true
                     # blkid rc: 0=filesystem found (KEEP -- a reattached/snapshot-restored volume with
@@ -2190,23 +2075,22 @@ Resources:
                     # FAIL LOUD if still empty so an empty UUID never writes a match-everything fstab line.
                     UUID=""
                     for i in $(seq 1 10); do UUID="$(blkid -s UUID -o value "$DISK")"; [ -n "$UUID" ] && break; udevadm settle --timeout=30 2>/dev/null || true; sleep 2; done
-                    if [ -z "$UUID" ]; then echo "FATAL: DatabaseMode=Local but blkid returned no UUID for $DISK after retries" >&2; exit 1; fi
+                    if [ -z "$UUID" ]; then echo "FATAL: blkid returned no UUID for $DISK after retries" >&2; exit 1; fi
                     # fstab pass field 0: never boot-fsck this optional volume (a `2` can escalate to
                     # emergency.target if it is absent). `nofail` so a missing volume does not wedge boot --
                     # the fail-closed broch.service guard is what actually stops broch from starting blank.
                     grep -q "^UUID=$UUID " /etc/fstab || echo "UUID=$UUID /var/lib/docker/volumes ext4 defaults,nofail 0 0" >> /etc/fstab
-                    mountpoint -q /var/lib/docker/volumes || mount /var/lib/docker/volumes || { echo "FATAL: DatabaseMode=Local but mounting the data volume at /var/lib/docker/volumes failed" >&2; exit 1; }
+                    mountpoint -q /var/lib/docker/volumes || mount /var/lib/docker/volumes || { echo "FATAL: mounting the data volume at /var/lib/docker/volumes failed" >&2; exit 1; }
                     # A volume restored from a smaller snapshot (DataVolumeSnapshotId) keeps the snapshot's
                     # filesystem size; grow it online to fill the volume (a no-op otherwise).
                     resize2fs "$DISK" >/dev/null 2>&1 || echo "WARN: resize2fs on $DISK failed; the filesystem keeps its current size" >&2
-                   ) || echo "DatabaseMode=Local data volume setup failed -- see FATAL above" >> /opt/broch/boot-fatal
-                  fi
+                   ) || echo "data volume setup failed -- see FATAL above" >> /opt/broch/boot-fatal
                 - install -m 0755 -d /etc/apt/keyrings
                 - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
                 - chmod a+r /etc/apt/keyrings/docker.asc
                 - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list
                 - apt-get update
-                - apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+                - apt-get install -y -o DPkg::Lock::Timeout=120 docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
                 # Write the large static assets (compose + Caddyfile) from template metadata.
                 # aws-cfn-bootstrap isn't packaged for Ubuntu; install from the AWS-hosted
                 # tarball (--break-system-packages: Ubuntu 24.04 is PEP-668 externally-managed).
@@ -2233,15 +2117,15 @@ Resources:
                 - systemctl daemon-reload
                 # Apply later BrochVersion stack updates in place (on-version-change.sh).
                 - systemctl enable --now cfn-hup.service || echo "WARN - cfn-hup did not start, so BrochVersion stack updates will not reach this instance until it runs"
-                # DatabaseMode=Local first-boot guard (belt-and-suspenders for the ConditionPathIsMountPoint
-                # drop-in, which gates reboots): refuse to START broch unless the data volume is mounted. If
-                # unmounted, do NOT enable broch -- the health wait below then finds no healthy container and
-                # cfn-signals failure, rolling the stack back fast instead of initialising Postgres on the
-                # ephemeral root disk. Never exits non-zero, so cfn-signal still runs. No-op for other modes.
+                # First-boot guard (belt-and-suspenders for the ConditionPathIsMountPoint drop-in, which gates
+                # reboots): refuse to START broch unless the data volume is mounted. If unmounted, do NOT enable
+                # broch -- the health wait below then finds no healthy container and cfn-signals failure, rolling
+                # the stack back fast instead of initialising Postgres or Caddy's store on the ephemeral root
+                # disk. Never exits non-zero, so cfn-signal still runs.
                 - |
-                  if [ "${DatabaseMode}" = "Local" ] && ! mountpoint -q /var/lib/docker/volumes; then
-                    echo "FATAL: DatabaseMode=Local but /var/lib/docker/volumes is not mounted -- NOT starting broch (would initialise Postgres on the root disk)" >&2
-                    echo "DatabaseMode=Local data volume not mounted at /var/lib/docker/volumes" >> /opt/broch/boot-fatal
+                  if ! mountpoint -q /var/lib/docker/volumes; then
+                    echo "FATAL: /var/lib/docker/volumes is not mounted -- NOT starting broch (would put its state on the root disk)" >&2
+                    echo "data volume not mounted at /var/lib/docker/volumes" >> /opt/broch/boot-fatal
                   elif [ -s /opt/broch/boot-fatal ]; then
                     echo "NOT starting broch: a boot step recorded a FATAL error (/opt/broch/boot-fatal)" >&2
                   else
@@ -2274,40 +2158,71 @@ Resources:
             # consumed the DbEndpoint / Has* / Is* values) now lives in cfn-init metadata with
             # its own Fn::Sub map — see the Instance Metadata block. Unused map entries are a
             # CloudFormation validation error, so this map carries exactly what UserData uses.
-            # DatabaseMode=Local: the attached data volume's id, used in runcmd to resolve its nitro
-            # NVMe device by serial (the volume id minus its dash). Empty for the other modes.
-            - DataVolumeId: !If [IsLocal, !Ref DataVolume, ""]
+            # The attached data volume's id, used in runcmd to resolve its nitro NVMe device by serial
+            # (the volume id minus its dash).
+            - DataVolumeId: !Ref DataVolume
               # The Elastic IP in use: the stack's, or the one ElasticIpAllocationId brought.
               PublicIpAddr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
-              # The ONE public hostname, composed from the zone + share subdomain (apex when the
-              # subdomain is empty). Fanned out to Caddy + broch via BROCH_WILDCARD_HOSTNAME in .env.
-              WildcardHostname: !If [HasShareSubdomain, !Sub "${ShareSubdomain}.${DnsZone}", !Ref DnsZone]
-              # In-container path Caddy reads the GCP SA JSON from (GoogleCloudDns only).
-              GcpCredsPath: !If [UseGoogleDns, "/etc/caddy/certs/gcp-sa.json", ""]
+              # The ONE public hostname, composed from the zone + share subdomain (never the apex).
+              # Fanned out to Caddy + broch via BROCH_WILDCARD_HOSTNAME in .env.
+              WildcardHostname: !Sub "${ShareSubdomain}.${DnsZone}"
+              # Developer Access domain, composed the same way (in the same zone); empty leaves Access off.
+              AccessDomain: !If [HasAccessSubdomain, !Sub "${AccessSubdomain}.${DnsZone}", ""]
 
 Outputs:
+  SetupUrl:
+    Description: Sign-in setup page (Broch 2.1.0 or later). A fresh install starts in sign-in setup; enter the setup token here.
+    Value: !Sub "https://${ShareSubdomain}.${DnsZone}/setup/identity"
+  SetupTokenCommand:
+    Description: Prints the setup token from Secrets Manager with your own AWS credentials (it needs secretsmanager:GetSecretValue on SetupTokenSecretArn). Enter it on the SetupUrl page. Broch accepts it once per server start, while it has no identity provider; see README Sign-in setup.
+    Value: !Sub "aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${SetupTokenSecret} --query SecretString --output text"
+  SetupTokenSecretArn:
+    Description: The Secrets Manager secret holding the setup token (the console's Retrieve secret value shows it).
+    Value: !Ref SetupTokenSecret
   Url:
-    Description: Broch URL (sign in here once Caddy has issued the cert).
-    Value: !If [HasShareSubdomain, !Sub "https://${ShareSubdomain}.${DnsZone}", !Sub "https://${DnsZone}"]
+    Description: Broch URL (once Caddy has issued the cert; set up sign-in first at SetupUrl).
+    Value: !Sub "https://${ShareSubdomain}.${DnsZone}"
   PublicIp:
-    Description: Elastic IP. With DnsAutoRecords=Auto (the default) the apex/wildcard A records point here automatically (native records on Route53, caddy-dynamicdns on Cloudflare / DigitalOcean / GoogleCloudDns); with DnsAutoRecords=Manual or CertMode=Byo, point both records here yourself.
+    Description: Elastic IP. With DnsAutoRecords=Auto (the default) the apex/wildcard A records point here automatically (native records on Route53, caddy-dynamicdns on Cloudflare); with DnsAutoRecords=Manual, point both records here yourself.
     Value: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
   DnsHint:
-    Description: The apex + wildcard A records to create when you own the records (DnsAutoRecords=Manual, or CertMode=Byo). No-op when DnsAutoRecords=Auto creates them for you.
+    Description: The apex + wildcard A records to create when you own the records (DnsAutoRecords=Manual). No-op when DnsAutoRecords=Auto creates them for you.
     Value: !If
-      - HasShareSubdomain
+      # The created zone hides any record for the host at the parent, so Manual records go in it.
+      # With Auto, the stack owns (and deletes) the records in it: nothing to create.
+      - CreatesSubzone
+      - !If
+        - IsRoute53AutoRecords
+        - !Sub "DnsAutoRecords=Auto: the stack creates the A records ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} in the zone it created, and deletes them with it; there are none to create."
+        - !Sub
+          - "Create A records in the Route 53 zone this stack created, ${ShareSubdomain}.${DnsZone} (not in ${DnsZone}): ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} -> ${Addr}. Delete them before deleting the stack: Route 53 does not delete a zone that still has records."
+          - Addr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
       - !Sub
         - "Create A records: ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} -> ${Addr} (DNS-only / grey-cloud on Cloudflare)"
         - Addr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
-      - !Sub
-        - "Create A records: ${DnsZone} and *.${DnsZone} -> ${Addr} (DNS-only / grey-cloud on Cloudflare)"
-        - Addr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
+  SubzoneNameServers:
+    Condition: CreatesSubzone
+    Description: DnsSubzone=Create - the created zone's four name servers. Add each as an NS record for the Broch subdomain at your domain's DNS provider.
+    Value: !Join [",", !GetAtt BrochSubzone.NameServers]
+  SubzoneDelegationHint:
+    Condition: CreatesSubzone
+    Description: DnsSubzone=Create - the delegation to add, and what happens until it resolves.
+    Value: !Sub
+      - "At the DNS provider for ${DnsZone}, add NS records for ${ShareSubdomain}.${DnsZone} with these values: ${Ns}. Broch's certificate is issued once the delegation resolves; Caddy retries with a growing wait, so restart Caddy after adding them (README). Before deleting this stack, remove these NS records: a delegation to a deleted zone can be taken over."
+      - Ns: !Join [", ", !GetAtt BrochSubzone.NameServers]
+  AccessDnsHint:
+    Description: Developer Access's loopback record, which you create yourself (it never points at this instance).
+    Value: !If
+      - HasAccessSubdomain
+      - !Sub "Developer Access: create *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer's own machine; the stack does not create it."
+      - "Developer Access is off (AccessSubdomain is empty)."
   Readiness:
     Description: Expected first-boot behavior -- the appliance is warming up, not broken, until this completes.
     Value: !If
-      - HasShareSubdomain
+      # DnsSubzone=Create: nothing resolves until the delegation exists.
+      - CreatesSubzone
+      - !Sub "First boot takes ~3-10 minutes, but https://${ShareSubdomain}.${DnsZone} will not load until you add the NS records in SubzoneDelegationHint, they resolve, and Let's Encrypt issues the certificate -- this is expected, not a failed deploy. The appliance is ready when https://${ShareSubdomain}.${DnsZone}/healthz returns 200."
       - !Sub "First boot takes ~3-10 minutes: instance provisioning, container pulls, DNS propagation, and Let's Encrypt TLS issuance. https://${ShareSubdomain}.${DnsZone} will not load until this finishes -- this is expected, not a failed deploy. The appliance is ready when https://${ShareSubdomain}.${DnsZone}/healthz returns 200."
-      - !Sub "First boot takes ~3-10 minutes: instance provisioning, container pulls, DNS propagation, and Let's Encrypt TLS issuance. https://${DnsZone} will not load until this finishes -- this is expected, not a failed deploy. The appliance is ready when https://${DnsZone}/healthz returns 200."
   MasterKeySecretArn:
     Description: The Secrets Manager secret holding BROCH_MASTER_KEY (generated by the stack unless you supplied one). Save a copy outside this stack (MasterKeyBackupCommand prints it); a new stack that reuses this database needs the same value as BrochMasterKey.
     Value: !Ref MasterKeySecret

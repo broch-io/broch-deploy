@@ -20,8 +20,8 @@ loses state" incident class:
   R3b  Every docker-compose stack maps Caddy's /data to a NAMED volume, so issued
        certificates survive container recreation instead of re-requesting against
        Let's Encrypt's duplicate-certificate rate limit.
-  R4   The master key is never a template default: the Bicep master-key parameters
-       have no default, so a redeploy can never silently proceed with a key that
+  R4   The master key is never a template default: the azure-vm brochMasterKey
+       parameter has no default, so a redeploy can never silently proceed with a key that
        does not match the database it reuses. The aws-vm BrochMasterKey defaults to
        empty only, which GENERATES the key into its Secrets Manager secret: the
        secret stores the parameter when set and otherwise runs the one pinned
@@ -32,7 +32,11 @@ loses state" incident class:
        SnapshotRestoreRequiresMasterKey Rule requires the key for the deploy known to
        reuse a database (a Local snapshot restore). LocalDbPasswordSecret keeps its
        Name and is retained on replacement and on stack delete too: that restore also
-       needs the Local database password.
+       needs the Local database password. The instance role reads only this stack's
+       salted secrets, and in ExistingServer mode the first boot deletes the
+       database admin password secret after its carve (every container can reach the
+       role); the role may delete that one secret only, and it and the broch role's
+       password secret stay exactly as they are.
   EMAIL The Let's Encrypt email is required everywhere: the azure-vm acmeEmail has
        no default and a @minLength, the aws-vm AcmeEmail has no Default and an
        AllowedPattern that rejects '', and every compose file whose Caddyfile uses
@@ -44,34 +48,29 @@ loses state" incident class:
        are never :latest (a floating tag would roll a recreated box across an
        irreversible EF-migration boundary). Delegates the per-site sync check to
        bump-broch-version.py --check (the pin catalog's single source of truth)
-       and additionally sweeps for off-catalog image references. broch-caddy is
-       deliberately :latest (schema-free sidecar) and exempt.
+       and additionally sweeps for off-catalog image references. A broch-caddy
+       image reference outside a comment names the release line of that pin
+       (X.Y), never :latest, no tag or an X.Y.Z: :latest would bring a later
+       release's Caddy build.
   ZONE No hard-coded availability zone anywhere in the deploy surface: a pinned
        zone deploys fine for us and then fails (capacity/unsupported zone) or
        silently mis-places a data volume for a customer account/region that
        cannot satisfy it. Zones must come from a parameter/variable or a dynamic
        lookup, never a literal.
-  AUTH Every deploy target (compose, VM, container) hands broch the full
-       AUTHENTICATION__* key set from its deployment inputs (every provider's
-       fields, not just the ones the smoke tests happen to fill): a dropped
-       TENANTID / INSTANCE / AUTHORITY line boots fine for Auth0 and fails broch's
-       required-field check at boot for every Entra or OIDC customer. Both Bicep
-       templates also route the audience and provider through checkedAuthAudience
-       and checkedAuthProvider, fail() guards that refuse settings broch would
-       refuse at startup at preflight, before any resource.
+  AUTH No deploy target (compose and its .env.example, VM) sends broch an
+       Authentication setting, in any case, in the env (__) or colon form. Broch
+       reads its identity provider only from the configuration stored in the app
+       and ignores those settings, so a template field for one would do nothing:
+       sign-in is set up in the app, with the one-time setup token.
   DNSRG The azure-vm template hands Caddy the Azure DNS zone's resource group
        through checkedDnsZoneResourceGroup, a fail() guard that refuses a blank one
        at preflight when either Azure DNS provider is selected: Caddy can't issue
        the certificate without it, so the deployment would succeed with a VM that
        never serves TLS.
-  WIRE The Terraform targets give broch nothing outside the setting local the configuration
-       contract check (config-contract.py) renders except the master key, connection string
-       and client secret references, each wired from the generator that check sizes: a
-       stray setting, or a master key from another generator, would be judged by nothing.
   AMI  The aws-vm UbuntuAmi default pins a Canonical release serial, never the
        stable/current alias: CloudFormation re-resolves SSM parameters on every
        stack update, so the alias turned any update after a new Ubuntu image into
-       an instance replacement (a rollback in Local mode, whose data volume the new
+       an instance replacement (a rollback, since the old instance holds the data volume the new
        instance cannot attach).
 
 Usage: deploy-lint.py [--root DIR]     (default: the repo containing this script)
@@ -243,25 +242,71 @@ def rule_r3b(root: str) -> None:
                         "/data is bind-mounted instead of using a named volume")
 
 
+# R4's ExistingServer pins (aws-vm template), comment and blank lines aside. Every container on the
+# instance can reach the instance role, so the first boot deletes the database admin password secret
+# after its carve; the role reads only this stack's salted secrets and may delete only that one.
+_SECRET_ARN = '"arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}-${Salt}'
+_SALT = '- Salt: !Select [2, !Split ["/", !Ref "AWS::StackId"]]'
+READ_BROCH_SECRETS = [
+    "          PolicyDocument:",
+    '            Version: "2012-10-17"',
+    "            Statement:",
+    "              - Effect: Allow",
+    "                Action: secretsmanager:GetSecretValue",
+    "                Resource: !Sub",
+    f'                  - {_SECRET_ARN}/broch-*"',
+    f"                  {_SALT}",
+    "              - !If",
+    "                - IsExistingServer",
+    "                - Effect: Allow",
+    "                  Action: secretsmanager:DeleteSecret",
+    "                  Resource: !Sub",
+    f'                    - {_SECRET_ARN}/broch-db-admin-password-??????"',
+    f"                    {_SALT}",
+    "                - !Ref AWS::NoValue",
+]
+ADMIN_PASSWORD_SECRET = [
+    "    Type: AWS::SecretsManager::Secret",
+    "    Condition: IsExistingServer",
+    "    Metadata: { cfn-lint: { config: { ignore_checks: [W1030] } } }",
+    "    Properties:",
+    "      Name: !Sub",
+    '        - "${AWS::StackName}-${Salt}/broch-db-admin-password"',
+    f"        {_SALT}",
+    "      SecretString: !Ref DbAdminPassword",
+]
+ROLE_PASSWORD_SECRET = [
+    "    Type: AWS::SecretsManager::Secret",
+    "    Condition: IsExistingServer",
+    "    Properties:",
+    "      Name: !Sub",
+    '        - "${AWS::StackName}-${Salt}/broch-role-password"',
+    f"        {_SALT}",
+    "      Description: Password for the least-privilege broch role carved onto the existing server.",
+    "      GenerateSecretString:",
+    "        PasswordLength: 32",
+    "        ExcludePunctuation: true",
+]
+
+
 def rule_r4(root: str) -> None:
     """Master-key parameters are required — no default in any marketplace template."""
-    # bicep: a master-key param line must not carry a default.
-    for rel in ("bicep/azure-vm/main.bicep", "bicep/azure-container-apps/mainTemplate.bicep"):
-        lines = read_lines(root, rel)
-        if lines is None:
-            continue
+    # bicep: the master-key param line must not carry a default.
+    rel = "bicep/azure-vm/main.bicep"
+    lines = read_lines(root, rel)
+    if lines is not None:
         found = False
         for i, line in enumerate(lines):
-            m = re.match(r"\s*param\s+(brochMasterKey|masterKey)\s+string(.*)", line)
+            m = re.match(r"\s*param\s+brochMasterKey\s+string(.*)", line)
             if m:
                 found = True
-                if "=" in m.group(2):
+                if "=" in m.group(1):
                     violate("R4", rel, i + 1,
-                            f"master-key param {m.group(1)} has a default — it must be "
+                            "master-key param brochMasterKey has a default — it must be "
                             "required so a redeploy can never silently run with a key "
                             "that does not match the reused database")
         if not found:
-            violate("R4", rel, 1, "no master-key param found (brochMasterKey/masterKey)")
+            violate("R4", rel, 1, "no master-key param found (brochMasterKey)")
     # cloudformation: BrochMasterKey defaults to "" (generate), never to a value, and the
     # generate-or-store secret around it keeps its shape.
     for rel in aws_templates(root):
@@ -325,6 +370,60 @@ def rule_r4(root: str) -> None:
             ):
                 if text not in local_pw:
                     violate("R4", rel, start + 1, f"LocalDbPasswordSecret {why}")
+        # The setup token: render-secrets.sh copies it into .env at first boot only, so a changed
+        # generator (or a rename) would re-mint the stored value on the next stack update while the
+        # instance keeps the old one, and the token the operator reads would not work.
+        start, token = block("SetupTokenSecret")
+        if start is None:
+            violate("R4", rel, 1, "no SetupTokenSecret resource found")
+        else:
+            for text, why in (
+                ('        - "${AWS::StackName}-${Salt}/broch-setup-token"', "changed its Name (a rename "
+                 "replaces the secret, and the replacement generates a value the instance never read)"),
+                ("      GenerateSecretString: { PasswordLength: 44, ExcludePunctuation: true }",
+                 "does not generate with the pinned generator — changing it re-mints the token on the "
+                 "next stack update, while the instance keeps the one it read at first boot"),
+            ):
+                if text not in token:
+                    violate("R4", rel, start + 1, f"SetupTokenSecret {why}")
+        # ExistingServer: every container can reach the instance role, so the instance deletes the
+        # database admin password secret after the first boot's carve. The role reads only this
+        # stack's salted secrets and may delete only that one; the carve runs once, so the broch
+        # role's password secret must stay as it is (a new Name or generator mints a password the role
+        # lacks), and so must the deleted secret's resource (any change to it fails every update).
+        # Each piece is pinned whole, comment lines aside, so an added Resource, Action or property
+        # fails as surely as a changed one, and a pinned text that survives only in a comment does not
+        # count. Only grants spelled secretsmanager:<Action> are checked outside the policy.
+        code = [(i, l) for i, l in enumerate(lines) if not l.lstrip().startswith("#")]
+        policy_at = next((i for i, l in code if l == "        - PolicyName: read-broch-secrets"), None)
+        policy_end = next((i for i, l in code if policy_at is not None and i > policy_at
+                           and re.match(r"        - PolicyName:|  \S", l)), len(lines))
+        policy = [l for i, l in code if policy_at is not None and policy_at < i < policy_end and l.strip()]
+        if policy != READ_BROCH_SECRETS:
+            violate("R4", rel, (policy_at or 0) + 1,
+                    "the instance role's read-broch-secrets policy is not exactly: read this stack's salted "
+                    "broch-* secrets, and in ExistingServer only, delete the database admin password secret")
+        for i, l in code:
+            if policy_at is not None and policy_at <= i < policy_end:
+                continue
+            for action in re.findall(r"secretsmanager:([A-Za-z*?]+)", l):
+                if action != "GetSecretValue":
+                    violate("R4", rel, i + 1, f"secretsmanager:{action} is granted outside read-broch-secrets: "
+                            "the instance role may delete only the database admin password secret")
+        delete = 'aws --region "${AWS::Region}" secretsmanager delete-secret --secret-id "$admin_secret" ' \
+                 "--force-delete-without-recovery"
+        if not any(delete in l for _, l in code):
+            violate("R4", rel, 1, "the ExistingServer carve no longer deletes the database admin password "
+                    "secret, which every container on the instance could then read")
+        for name, pinned, why in (
+            ("DbAdminPasswordSecret", ADMIN_PASSWORD_SECRET, "changed (the first boot deletes this secret "
+             "by its Name, so any later change to the resource fails every ExistingServer stack update)"),
+            ("BrochRolePasswordSecret", ROLE_PASSWORD_SECRET, "changed (the carve sets this password once, at "
+             "the first boot: a rename or another generator mints a password the role on the server lacks)"),
+        ):
+            start, secret = block(name)
+            if start is None or [l for l in secret if l.strip() and not l.lstrip().startswith("#")] != pinned:
+                violate("R4", rel, (start or 0) + 1, f"{name} is missing or {why}")
         start, rule = block("SnapshotRestoreRequiresMasterKey")
         if start is None or not any("DataVolumeSnapshotId" in l for l in rule) \
                 or not any('Assert: !Not [!Equals [!Ref BrochMasterKey, ""]]' in l for l in rule):
@@ -410,169 +509,46 @@ def rule_meta(root: str) -> None:
                 violate("META", rel, i + 1, "tooling telemetry marker in a customer template -- remove it")
 
 
-AUTH_KEYS = ("PROVIDER", "CLIENTID", "ADMINROLES", "DOMAIN", "TENANTID", "INSTANCE", "AUTHORITY", "AUDIENCE")
-# Each key's deployment input, snake_case; each target spells it in its own convention.
-AUTH_INPUT = {"PROVIDER": "provider", "CLIENTID": "client_id", "ADMINROLES": "admin_roles", "DOMAIN": "domain",
-              "TENANTID": "tenant_id", "INSTANCE": "instance", "AUTHORITY": "authority", "AUDIENCE": "audience",
-              "CLIENTSECRET": "client_secret"}
-
-
-def camel(key: str) -> str:
-    return "".join(part.title() for part in AUTH_INPUT[key].split("_"))
-
-
 def uncommented_lines(root: str, rel: str):
     """The file's lines with comments blanked: `#` everywhere, plus `//` and `/* */` in
-    Terraform and Bicep (only there -- a shell glob like `lists/*` in cloud-init is not a
-    comment opener). Blanked, not dropped, so an index is still the file's line number - 1."""
+    Bicep (only there -- a shell glob like `lists/*` in cloud-init is not a comment
+    opener). Blanked, not dropped, so an index is still the file's line number - 1."""
     lines = read_lines(root, rel)
     if lines is None:
         return None
-    if rel.endswith((".tf", ".bicep")):
+    if rel.endswith(".bicep"):
         text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group().count("\n"), "\n".join(lines), flags=re.S)
         lines = ["" if line.lstrip().startswith("//") else line for line in text.split("\n")]
     return ["" if line.lstrip().startswith("#") else line for line in lines]
 
 
 def rule_auth(root: str) -> None:
-    """Every target wires every AUTHENTICATION__ key to broch from that key's own input."""
-    why = "broch refuses to boot, or ignores what the customer entered, for the providers that need it"
-
-    def live_lines(rel):
-        return uncommented_lines(root, rel)
-
-    def line_of(live, hint):
-        """1-based line of the first live line mentioning the key, else 1 (the wiring is absent)."""
-        return next((i + 1 for i, line in enumerate(live) if re.search(hint, line)), 1)
-
-    def require(rel, keys, source, live=None, hint=lambda k: rf"AUTHENTICATION__{k}\b"):
-        """source(key) is a regex that one line must match."""
-        live = live_lines(rel) if live is None else live
-        for key in keys if live is not None else ():
-            if not any(re.search(source(key), line) for line in live):
-                violate("AUTH", rel, line_of(live, hint(key)),
-                        f"AUTHENTICATION__{key} is not wired from its own input -- {why}")
-
-    def require_sequence(rel, patterns, message, hint=None):
-        """Consecutive code lines (comments and blank lines skipped) matching the patterns in order."""
-        live = live_lines(rel)
-        if live is None:
-            return
-        code = [(i, line) for i, line in enumerate(live) if line.strip()]
-        n = len(patterns)
-        if not any(all(re.search(p, code[s + j][1]) for j, p in enumerate(patterns)) for s in range(len(code) - n + 1)):
-            violate("AUTH", rel, line_of(live, hint or patterns[0]), message)
-
-    def require_block(rel, keys, name, source):
-        """Multi-line env entries: a line matching name(key) with source(key) on the next
-        non-blank line (comments are blanked, so a comment between the two doesn't break it)."""
-        live = live_lines(rel)
-        code = [line for line in live if line.strip()] if live is not None else []
-        for key in keys if live is not None else ():
-            if not any(re.search(name(key), a) and re.search(source(key), b) for a, b in zip(code, code[1:])):
-                violate("AUTH", rel, line_of(live, name(key)),
-                        f"AUTHENTICATION__{key} is not wired from its own input -- {why}")
-
-    # compose: the broch service maps each key from the same-named environment/.env entry. Only
-    # the broch service counts -- the same line under caddy would never reach broch.
-    base = os.path.join(root, "docker-compose")
-    for entry in sorted(os.listdir(base)) if os.path.isdir(base) else []:
-        rel = os.path.join("docker-compose", entry, "docker-compose.yml")
-        if not os.path.isfile(os.path.join(root, rel)):
-            continue
-        live = live_lines(rel)
-        if live is None:
-            continue
-        services = next((i for i, line in enumerate(live) if re.fullmatch(r"services:\s*(?:#.*)?", line)), None)
-        start = next((i for i in range(services + 1, len(live)) if re.fullmatch(r"  broch:\s*(?:#.*)?", live[i])),
-                     None) if services is not None else None
-        if start is None or any(re.match(r"\S", live[i]) for i in range(services + 1, start)):
-            violate("AUTH", rel, 1, "no `broch:` service found under `services:`")
-            continue
-        end = next((i for i in range(start + 1, len(live)) if re.match(r"(?:  )?\S", live[i])), len(live))
-        broch = ["" if not start <= i < end else line for i, line in enumerate(live)]
-        require(rel, (*AUTH_KEYS, "CLIENTSECRET"),
-                lambda k: rf"^\s+AUTHENTICATION__{k}:\s*\$\{{AUTHENTICATION__{k}:-\}}\s*$", live=broch)
-    # VM appliances write the keys into /opt/broch/.env: a Terraform templatefile var, a Bicep
-    # __TOKEN__ replace, a CloudFormation ${Param}. A literal, or another key's input, would boot
-    # but ignore what the customer entered. The client secret is hydrated from the platform
-    # secret store at boot on azure-vm and aws-vm, so it is not in those templates as a value.
-    do_var = lambda k: "admin_roles" if k == "ADMINROLES" else f"auth_{AUTH_INPUT[k]}"
-    # DigitalOcean single-quotes them, so docker compose takes the value literally (unquoted, it
-    # would trim it and interpolate any $VAR in it).
-    require("terraform/digitalocean/cloud-init.yaml", (*AUTH_KEYS, "CLIENTSECRET"),
-            lambda k: rf"^\s+AUTHENTICATION__{k}='\$\{{{do_var(k)}\}}'\s*$")
-    require("bicep/azure-vm/cloud-init.yaml", AUTH_KEYS,
-            lambda k: rf"^\s+AUTHENTICATION__{k}='__AUTH_{AUTH_INPUT[k].upper()}__'\s*$")
-    # ...and main.bicep fills each token from the key's own parameter. The audience and provider go
-    # through checkedAuthAudience / checkedAuthProvider, the fail() guards that refuse settings
-    # Broch would refuse at startup, at preflight.
-    vm_input = lambda k: {"AUDIENCE": "checkedAuthAudience", "PROVIDER": "checkedAuthProvider"}.get(k, f"auth{camel(k)}")
-    require("bicep/azure-vm/main.bicep", AUTH_KEYS,
-            lambda k: rf"^\s+\['__AUTH_{AUTH_INPUT[k].upper()}__',\s*{vm_input(k)}\]",
-            hint=lambda k: rf"__AUTH_{AUTH_INPUT[k].upper()}__")
-    for rel in aws_templates(root):
-        require(rel, AUTH_KEYS, lambda k: rf"^\s+AUTHENTICATION__{k}='\$\{{Auth{camel(k)}\}}'\s*$")
-        require(rel, ("CLIENTSECRET",),
-                lambda k: rf"^\s*put AUTHENTICATION__{k} broch-auth-client-secret$")
-    # Terraform targets keep the plain settings in one local (local.broch_environment on the
-    # container targets, local.user_data on DigitalOcean): what the configuration contract check
-    # (scripts/config-contract.py) renders. These pin the resource to use exactly that local, whole
-    # and unfiltered, so what the check judges is what Broch gets. The client secret is a separate
-    # secret reference on the container targets.
-    rendered = ("is not set from the local the configuration contract check renders, so the check would "
-                "judge settings broch never gets")
-    ecs = "terraform/aws-ecs/compute.tf"
-    require(ecs, AUTH_KEYS, lambda k: rf"^\s+AUTHENTICATION__{k}\s*=\s*var\.auth_{AUTH_INPUT[k]}\s*$")
-    require_sequence(ecs, [r"^\s+environment\s*=\s*\[for\s+(\w+),\s*(\w+)\s+in\s+local\.broch_environment\s*:"
-                           r"\s*\{\s*name\s*=\s*\1,\s*value\s*=\s*\2\s*\}\s*\]\s*$"],
-                     f"the task's environment {rendered}", hint=r"^\s+environment\s*=")
-    require_block(ecs, ("CLIENTSECRET",), lambda k: rf'^\s+name\s*=\s*"AUTHENTICATION__{k}"',
-                  lambda k: r"^\s+valueFrom\s*=\s*aws_secretsmanager_secret\.auth_client_secret\.arn\s*$")
-    aca_tf = "terraform/azure-container-apps/containerapp.tf"
-    require(aca_tf, AUTH_KEYS, lambda k: rf"^\s+AUTHENTICATION__{k}\s*=\s*var\.auth_{AUTH_INPUT[k]}\s*$")
-    require_sequence(aca_tf, [r'^\s+dynamic\s+"env"\s*\{\s*$', r"^\s+for_each\s*=\s*local\.broch_environment\s*$",
-                              r"^\s+content\s*\{\s*$", r"^\s+name\s*=\s*env\.key\s*$",
-                              r"^\s+value\s*=\s*env\.value\s*$", r"^\s+\}\s*$", r"^\s+\}\s*$"],
-                     f"the container's env {rendered}")
-    do_tf = "terraform/digitalocean/main.tf"
-    require_sequence(do_tf, [r'^\s+user_data\s*=\s*templatefile\("\$\{path\.module\}/cloud-init\.yaml",\s*\{\s*$'],
-                     "local.user_data must be the cloud-init.yaml templatefile")
-    require_sequence(do_tf, [r"^\s+user_data\s*=\s*local\.user_data\s*$"], f"the droplet's user_data {rendered}",
-                     hint=r"^\s+user_data\s*=\s*(?!templatefile)")
-    require_block(aca_tf, ("CLIENTSECRET",), lambda k: rf'^\s+name\s*=\s*"AUTHENTICATION__{k}"',
-                  lambda k: r'^\s+secret_name\s*=\s*"auth-client-secret"\s*$')
-    # Bicep values may be expressions (INSTANCE defaults to the cloud's login endpoint), so the
-    # value line must reference the key's own parameter rather than equal it -- as an expression,
-    # not inside a '...' string literal (no quote may precede it on the line). The audience and
-    # provider go through the fail() guards, as on azure-vm.
-    aca_bicep = "bicep/azure-container-apps/mainTemplate.bicep"
-    bicep_input = lambda k: {"AUDIENCE": "checkedAuthAudience", "PROVIDER": "checkedAuthProvider",
-                             "ADMINROLES": "adminRoles"}.get(k, f"auth{camel(k)}")
-    require_block(aca_bicep, AUTH_KEYS, lambda k: rf"^\s+name:\s*'AUTHENTICATION__{k}'",
-                  lambda k: rf"^\s+value:[^'\n]*\b{bicep_input(k)}\b")
-    require_block(aca_bicep, ("CLIENTSECRET",), lambda k: rf"^\s+name:\s*'AUTHENTICATION__{k}'",
-                  lambda k: r"^\s+secretRef:\s*'auth-client-secret'\s*$")
-    # The guard itself: a params-only variable whose Auth0 branch fail()s. ARM evaluates it at
-    # preflight, so an Auth0 deployment without an audience never creates a resource.
-    for rel in ("bicep/azure-vm/main.bicep", aca_bicep):
-        live = live_lines(rel)
-        if live is None:
-            continue
-        guard = next((i for i, line in enumerate(live) if line.startswith("var checkedAuthAudience =")), None)
-        # The declaration runs to its else line (`: authAudience`); inline // comments dropped.
-        end = next((i for i in range(guard, len(live)) if re.match(r"\s*:", live[i])), None) \
-            if guard is not None else None
-        body = [re.sub(r"\s*//.*", "", line) for line in live[guard:end + 1]] if end is not None else []
-        # No negation is allowed: a `!` could invert the audience test (e.g.
-        # `!(empty(trim(authAudience)))`). ACA's configure-in-app gate is the `authConfigured` flag.
-        cond = " ".join(body[:-1])
-        if not (body and "!" not in cond and re.search(r"==\s*'auth0'", cond)
-                and re.search(r"\bempty\(trim\(authAudience\)\)", cond)
-                and re.search(r"\?\s*fail\(", cond) and re.fullmatch(r"\s*:\s*authAudience\s*", body[-1])):
-            violate("AUTH", rel, guard + 1 if guard is not None else 1,
-                    "checkedAuthAudience must fail() for Auth0 with a blank authAudience and otherwise yield "
-                    "authAudience -- else broch refuses to boot only after the resources exist")
+    """No target sends broch an Authentication setting."""
+    # Broch reads its identity provider only from the configuration stored in the app and ignores
+    # every Authentication setting, so a template that sends one offers the customer a field that
+    # does nothing. Sign-in is set up in the app, unlocked with the one-time setup token.
+    # Broch reads configuration keys case-insensitively, in the env (__) or the colon form; the
+    # colon form needs a key after it, so a prose "Authentication: ..." is not a setting. Every file
+    # must exist, the built AWS variants included, as for the other rules: a missing one is a LINT
+    # violation, so a rename cannot silently empty the rule.
+    compose = "docker-compose"
+    if os.path.isdir(os.path.join(root, compose)):
+        variants = [e for e in sorted(os.listdir(os.path.join(root, compose)))
+                    if os.path.isfile(os.path.join(root, compose, e, "docker-compose.yml"))]
+        if not variants:
+            violate("LINT", compose, 1, "no docker-compose.yml found under it")
+    else:
+        violate("LINT", compose, 1, "expected directory is missing")
+        variants = []
+    surface = [f"{compose}/{v}/{name}" for v in variants for name in ("docker-compose.yml", ".env.example")]
+    surface += ["bicep/azure-vm/main.bicep", "bicep/azure-vm/cloud-init.yaml"]
+    surface += aws_templates(root)
+    key = re.compile(r"\bauthentication(__|:(?=\S))", re.I)
+    for rel in surface:
+        for i, line in enumerate(uncommented_lines(root, rel) or []):
+            if key.search(line):
+                violate("AUTH", rel, i + 1, "sends broch an Authentication setting, which broch ignores -- "
+                                            "sign-in is set up in the app; remove it")
 
 
 def rule_dnsrg(root: str) -> None:
@@ -604,10 +580,9 @@ def rule_dnsrg(root: str) -> None:
         violate("DNSRG", rel, guard + 1 if guard is not None else 1,
                 "checkedDnsZoneResourceGroup must fail() when usesAzureDns and dnsZoneResourceGroup is blank, "
                 f"and otherwise yield dnsZoneResourceGroup -- else {why}")
-    # ...and usesAzureDns must select exactly the Auto-mode Azure DNS providers. Pinned whole (whitespace
-    # aside): a flipped comparison or a negation would otherwise slip past and silently skip the guard.
-    expected = ("var usesAzureDns = certMode == 'Auto' && "
-                "(dnsProvider == 'AzureDns' || dnsProvider == 'AzureDnsServicePrincipal')")
+    # ...and usesAzureDns must select exactly the Azure DNS providers. Pinned whole (whitespace aside):
+    # a flipped comparison or a negation would otherwise slip past and silently skip the guard.
+    expected = "var usesAzureDns = dnsProvider == 'AzureDns' || dnsProvider == 'AzureDnsServicePrincipal'"
     uses = next((i for i, line in enumerate(live) if line.startswith("var usesAzureDns =")), None)
     if uses is None or " ".join(re.sub(r"\s*//.*", "", live[uses]).split()) != expected:
         violate("DNSRG", rel, uses + 1 if uses is not None else 1,
@@ -616,6 +591,9 @@ def rule_dnsrg(root: str) -> None:
 
 
 BROCH_IMAGE = re.compile(r"ghcr\.io/broch-io/broch:([A-Za-z0-9._-]+)")
+# Tagged or not (an untagged use pulls :latest); not a longer name such as broch-caddy-x.
+CADDY_IMAGE = re.compile(r"ghcr\.io/broch-io/broch-caddy(?![\w-])(?::([A-Za-z0-9._-]*))?")
+COMMENT = re.compile(r"(?:^|(?<=\s))#")
 
 
 def rule_pin(root: str) -> None:
@@ -632,17 +610,18 @@ def rule_pin(root: str) -> None:
 
     # Sweep for image references the catalog does not know about: any literal
     # ghcr.io/broch-io/broch:<tag> in the deploy surface must be the pinned version
-    # (and never latest). broch-caddy is not matched (deliberately :latest).
+    # (and never latest), and any ghcr.io/broch-io/broch-caddy reference its release line.
     try:
         with open(os.path.join(root, "scripts", "BROCH_VERSION"), encoding="utf-8") as f:
             pinned = f.read().strip()
     except FileNotFoundError:
         violate("PIN", "scripts/BROCH_VERSION", 1, "missing — it is the pin's single source of truth")
         return
-    for top in ("bicep", "cloudformation", "terraform", "docker-compose"):
+    line_pin = ".".join(pinned.split(".")[:2])
+    for top in ("bicep", "cloudformation", "docker-compose"):
         for dirpath, _dirs, files in os.walk(os.path.join(root, top)):
             for fn in files:
-                if not fn.endswith((".bicep", ".yaml", ".yml", ".tf", ".json")):
+                if not fn.endswith((".bicep", ".yaml", ".yml", ".json")):
                     continue
                 rel = os.path.relpath(os.path.join(dirpath, fn), root)
                 lines = read_lines(root, rel)
@@ -659,6 +638,22 @@ def rule_pin(root: str) -> None:
                             violate("PIN", rel, i + 1,
                                     f"broch image pinned to {tag}, but scripts/BROCH_VERSION "
                                     f"is {pinned} — bump with scripts/bump-broch-version.py")
+                    # Comments may name the image; anything else that names it is a use, and an
+                    # untagged use pulls :latest. A comment is a `#` at the start or after
+                    # whitespace (YAML's rule, so `https://…#x` stays code) or a whole `//` line.
+                    if line.lstrip().startswith("//"):
+                        continue
+                    code = COMMENT.split(line, 1)[0]
+                    for m in CADDY_IMAGE.finditer(code):
+                        tag = m.group(1)
+                        if tag != line_pin:
+                            named = (f":{tag}" if tag else "no tag (so :latest)" if tag is None
+                                     else "a tag this check cannot read")
+                            violate("PIN", rel, i + 1,
+                                    f"broch-caddy image names {named}, but the templates pin the "
+                                    f"release line of scripts/BROCH_VERSION ({pinned}), "
+                                    f"broch-caddy:{line_pin}, so a later release's Caddy never "
+                                    "reaches this install — bump with scripts/bump-broch-version.py")
 
 
 # A literal AWS availability zone, e.g. us-east-1a / eu-central-1b (an AZ is a
@@ -667,18 +662,16 @@ def rule_pin(root: str) -> None:
 AWS_AZ_LITERAL = re.compile(r"""["']?[a-z]{2}(?:-[a-z]+)+-\d[a-f]["']?\s*(?:$|,|\])""")
 # Property/attribute shapes that ASSIGN an availability zone.
 CFN_AZ_KEY = re.compile(r"^\s*AvailabilityZone\w*\s*:")
-TF_AZ_KEY = re.compile(r"^\s*availability_zone\w*\s*=")
 # bicep: a zones property with a literal array pins Azure zone indices ('1'/'2'/'3').
 BICEP_ZONES_LITERAL = re.compile(r"^\s*zones\s*:\s*\[\s*'")
 
 
 def rule_zone(root: str) -> None:
     """No hard-coded availability zone in any deploy target — zones must come from
-    a parameter/variable or a dynamic lookup (!Ref / !GetAZs / data source), never
-    a literal, so a template never assumes a zone a customer account/region can't
-    place resources in."""
+    a parameter or a dynamic lookup (!Ref / !GetAZs), never a literal, so a
+    template never assumes a zone a customer account/region can't place
+    resources in."""
     for top, exts in (("cloudformation", (".yaml", ".yml")),
-                      ("terraform", (".tf",)),
                       ("bicep", (".bicep",))):
         for dirpath, _dirs, files in os.walk(os.path.join(root, top)):
             for fn in files:
@@ -693,9 +686,7 @@ def rule_zone(root: str) -> None:
                              "never assumes a zone the target account/region can't place")
                 for i, line in enumerate(lines):
                     code = line.split("#", 1)[0].split("//", 1)[0]
-                    if TF_AZ_KEY.match(code) and AWS_AZ_LITERAL.search(code):
-                        violate("ZONE", rel, i + 1, hardcoded)
-                    elif CFN_AZ_KEY.match(code):
+                    if CFN_AZ_KEY.match(code):
                         value = code.split(":", 1)[1].strip()
                         if AWS_AZ_LITERAL.search(value):
                             violate("ZONE", rel, i + 1, hardcoded)
@@ -733,92 +724,7 @@ def rule_ami(root: str) -> None:
                 violate("AMI", rel, i + 1,
                         "UbuntuAmi defaults to Canonical's stable/current alias — CloudFormation "
                         "re-resolves it on every update, so any update after a new Ubuntu image "
-                        "replaces the instance (and rolls back in Local mode); pin a release serial")
-
-
-def rule_wire(root: str) -> None:
-    """Terraform targets: the only settings broch gets outside the local the configuration contract
-    check renders are the secret references, each wired from the generator the check judges."""
-    def code(rel):
-        """(line number, line) for the file's non-blank, non-comment lines."""
-        lines = read_lines(root, rel)
-        return None if lines is None else [
-            (i + 1, line) for i, line in enumerate(lines)
-            if line.strip() and not line.lstrip().startswith(("#", "//"))]
-
-    def sequence(rel, patterns, message):
-        lines = code(rel)
-        if lines is None:
-            return
-        n = len(patterns)
-        if not any(all(re.search(p, lines[s + j][1]) for j, p in enumerate(patterns))
-                   for s in range(len(lines) - n + 1)):
-            violate("WIRE", rel, 1, message)
-
-    outside = "a setting outside local.broch_environment is invisible to the configuration contract check"
-    # azure-container-apps: each static env block is one of these secret references.
-    aca = "terraform/azure-container-apps/containerapp.tf"
-    aca_secrets = {"BROCH_MASTER_KEY": "master-key", "ConnectionStrings__BrochConnection": "postgres-connection-string",
-                   "AUTHENTICATION__CLIENTSECRET": "auth-client-secret"}
-    lines = code(aca) or []
-    dynamic = [number for number, line in lines if re.search(r'\bdynamic\s+"env"', line)]
-    if len(dynamic) != 1:
-        violate("WIRE", aca, dynamic[1] if dynamic else 1, f'expected one dynamic "env" block (local.broch_environment): {outside}')
-    for k, (number, line) in enumerate(lines):
-        if re.fullmatch(r"\s+env\s*\{\s*", line):
-            name = re.fullmatch(r'\s+name\s*=\s*"(\w+)"\s*', lines[k + 1][1]) if k + 1 < len(lines) else None
-            secret = aca_secrets.get(name.group(1)) if name else None
-            if secret is None or k + 2 >= len(lines) or \
-                    not re.fullmatch(rf'\s+secret_name\s*=\s*"{secret}"\s*', lines[k + 2][1]):
-                violate("WIRE", aca, number, f"env block is not one of the secret references {sorted(aca_secrets)}: {outside}")
-    for name, secret in aca_secrets.items():
-        sequence(aca, [r"^\s+env\s*\{\s*$", rf'^\s+name\s*=\s*"{name}"\s*$', rf'^\s+secret_name\s*=\s*"{secret}"\s*$'],
-                 f"{name} is not set from the {secret} secret")
-    for secret, resource in (("master-key", "master_key"), ("postgres-connection-string", "postgres_connection_string")):
-        sequence(aca, [r"^\s+secret\s*\{\s*$", rf'^\s+name\s*=\s*"{secret}"\s*$',
-                       rf"^\s+key_vault_secret_id\s*=\s*azurerm_key_vault_secret\.{resource}\.id\s*$"],
-                 f"the {secret} secret is not azurerm_key_vault_secret.{resource}")
-    sequence("terraform/azure-container-apps/main.tf",
-             [r'^resource\s+"azurerm_key_vault_secret"\s+"master_key"\s*\{', r'^\s+name\s*=\s*"master-key"\s*$',
-              r"^\s+value\s*=\s*random_password\.master_key\.result\s*$"],
-             "the master-key secret is not random_password.master_key (the generator the contract check sizes)")
-    # aws-ecs: one environment list (the rendered local); each secret is one of these references.
-    ecs = "terraform/aws-ecs/compute.tf"
-    ecs_secrets = {"BROCH_MASTER_KEY": "master_key", "ConnectionStrings__BrochConnection": "connection_string",
-                   "AUTHENTICATION__CLIENTSECRET": "auth_client_secret"}
-    lines = code(ecs) or []
-    environments = [number for number, line in lines if re.search(r"\benvironment\s*=", line)]
-    if len(environments) != 1:
-        violate("WIRE", ecs, environments[1] if environments else 1, f"expected one task environment list: {outside}")
-    for number, line in lines:
-        if re.search(r"\benvironmentFiles\b", line):
-            violate("WIRE", ecs, number, f"environmentFiles: {outside}")
-    for k, (number, line) in enumerate(lines):
-        if not re.search(r"\bvalueFrom\b", line):
-            continue
-        # The secret's name: on the same line (a one-line object) or the line before (the usual layout).
-        # Anything else is flagged rather than assumed.
-        own = re.search(r'\bname\s*=\s*"(\w+)"', line)
-        prev = re.fullmatch(r'\s+name\s*=\s*"(\w+)"\s*', lines[k - 1][1]) if k else None
-        name = (own or prev).group(1) if own or prev else None
-        resource = ecs_secrets.get(name)
-        if resource is None or not re.search(rf"\bvalueFrom\s*=\s*aws_secretsmanager_secret\.{resource}\.arn\b", line):
-            violate("WIRE", ecs, number, f"secret {name or '(unnamed)'} is not one of the references {sorted(ecs_secrets)}: {outside}")
-    for name, resource in ecs_secrets.items():
-        sequence(ecs, [rf'^\s+name\s*=\s*"{name}"\s*$', rf"^\s+valueFrom\s*=\s*aws_secretsmanager_secret\.{resource}\.arn\s*$"],
-                 f"{name} is not set from aws_secretsmanager_secret.{resource}")
-    sequence("terraform/aws-ecs/database.tf",
-             [r'^resource\s+"aws_secretsmanager_secret_version"\s+"master_key"\s*\{',
-              r"^\s+secret_id\s*=\s*aws_secretsmanager_secret\.master_key\.id\s*$",
-              r"^\s+secret_string\s*=\s*random_password\.master_key\.result\s*$"],
-             "the master key secret is not random_password.master_key (the generator the contract check sizes)")
-    # digitalocean: the .env placeholder is replaced by the key the runcmd generates (the contract
-    # check sizes it from that openssl command).
-    sequence("terraform/digitalocean/cloud-init.yaml", [r"""^\s+MASTER_KEY=\$\(openssl rand -base64 \d+ \| tr -d '\\n'\)\s*$"""],
-             "the master key is not generated by the openssl line the contract check sizes")
-    sequence("terraform/digitalocean/cloud-init.yaml",
-             [r"""^\s+sed -i "s\|\^BROCH_MASTER_KEY=__GENERATED_AT_RUNTIME__\|BROCH_MASTER_KEY=\$\$\{MASTER_KEY\}\|" /opt/broch/\.env\s*$"""],
-             "the .env BROCH_MASTER_KEY placeholder is not replaced by the generated key")
+                        "replaces the instance (and rolls back); pin a release serial")
 
 
 def main() -> int:
@@ -838,7 +744,6 @@ def main() -> int:
     rule_meta(root)
     rule_auth(root)
     rule_dnsrg(root)
-    rule_wire(root)
     rule_pin(root)
     rule_zone(root)
     rule_ami(root)

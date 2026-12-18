@@ -8,13 +8,16 @@ fragments rather than re-typing the block:
   - docker-compose/*/tls.caddy               -> active block IS cloudflare.caddy
   - bicep/azure-vm/main.bicep                -> loadTextContent(... caddy-tls/<f>.caddy), ternary-select
   - cloudformation/aws-vm/build.sh+template  -> base64-embeds the fragments, selects one at boot
-  - terraform/digitalocean/{main.tf,cloud-init.yaml} -> templatefile reads the selected fragment
 
 Each target selects its provider at a different layer (a bicep ternary, a boot-time shell case in
-the CFN template, a Terraform lookup), and most provider paths are not exercised by a live deploy
+the CFN template), and most provider paths are not exercised by a live deploy
 on every change -- so this guard checks CORRESPONDENCE, not just presence: every target must select
 the fragment whose (plugin, credential env keys) match the provider it is wiring, including the two
 Route 53 variants. Pure static, no cloud. Exit 0 = in sync, 1 = drift.
+
+Later sections guard the rest of the Caddy wiring the same way: the auto-DNS fragment (5), the
+Developer Access writer and certificate bridge (6), and the network namespace caddy and broch share
+with the netns service (7).
 
 CANONICAL CATALOG -- the single source of truth this guard validates every target against. A new
 fragment / provider must be added here (and to each target) together, or the guard fails.
@@ -32,17 +35,14 @@ WPE_TLS = f"{REPO}/docker-compose/with-postgres-external/tls.caddy"
 BICEP = f"{REPO}/bicep/azure-vm/main.bicep"
 BUILD = f"{REPO}/cloudformation/aws-vm/build.sh"
 CFN = f"{REPO}/cloudformation/aws-vm/template.yaml"
-DO_MAIN = f"{REPO}/terraform/digitalocean/main.tf"
-DO_VARS = f"{REPO}/terraform/digitalocean/variables.tf"
-DO_CLOUDINIT = f"{REPO}/terraform/digitalocean/cloud-init.yaml"
 
 RESOLVERS = "resolvers 1.1.1.1 8.8.8.8"
 PROP_TIMEOUT = "propagation_timeout 300s"
 # Caddy dns plugin -> required propagation_delay FLOOR (slow providers only).
-SLOW_DELAY = {"route53": "propagation_delay 60s", "digitalocean": "propagation_delay 120s"}
+SLOW_DELAY = {"route53": "propagation_delay 60s"}
 
 # fragment file -> (Caddy dns plugin, frozenset of {env.*} credential keys the block must reference).
-# GOOGLE_APPLICATION_CREDENTIALS is a file path (not read inside the tls block), so it's not here.
+# The supported providers are Cloudflare, Azure DNS and Route 53; nothing else may come back.
 CATALOG = {
     "cloudflare.caddy":     ("cloudflare",     frozenset({"CLOUDFLARE_API_TOKEN"})),
     "route53.caddy":        ("route53",        frozenset({"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"})),
@@ -50,21 +50,18 @@ CATALOG = {
     "azure-mi.caddy":       ("azure",          frozenset({"AZURE_DNS_SUBSCRIPTION_ID", "AZURE_DNS_RESOURCE_GROUP"})),
     "azure-spn.caddy":      ("azure",          frozenset({"AZURE_DNS_SUBSCRIPTION_ID", "AZURE_DNS_RESOURCE_GROUP",
                                                           "AZURE_DNS_TENANT_ID", "AZURE_DNS_CLIENT_ID", "AZURE_DNS_CLIENT_SECRET"})),
-    "googleclouddns.caddy": ("googleclouddns", frozenset({"GCP_PROJECT"})),
-    "digitalocean.caddy":   ("digitalocean",   frozenset({"DO_AUTH_TOKEN"})),
-    "godaddy.caddy":        ("godaddy",        frozenset({"GODADDY_API_TOKEN"})),
 }
+# Credential keys of the removed providers (Google Cloud DNS, DigitalOcean DNS, GoDaddy): no compose
+# file may pass them to Caddy again.
+REMOVED_KEYS = frozenset({"GCP_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "DO_AUTH_TOKEN", "GODADDY_API_TOKEN"})
 
 # Which fragment each target's provider selector MUST resolve to (pins the route53 / azure variants).
 BICEP_EXPECT = {  # dnsProvider param value -> fragment file (explicit-keys route53: Azure VM has no instance role)
     "Cloudflare": "cloudflare.caddy", "AzureDns": "azure-mi.caddy",
     "AzureDnsServicePrincipal": "azure-spn.caddy", "Route53": "route53.caddy",
-    "GoogleCloudDns": "googleclouddns.caddy", "DigitalOcean": "digitalocean.caddy",
 }
 CFN_EXPECT = {  # DnsProvider value -> (build.sh var suffix, __PLACEHOLDER__, fragment file). route53 = instance role.
     "Cloudflare":     ("cloudflare",     "__TLS_CLOUDFLARE_B64__",     "cloudflare.caddy"),
-    "DigitalOcean":   ("digitalocean",   "__TLS_DIGITALOCEAN_B64__",   "digitalocean.caddy"),
-    "GoogleCloudDns": ("googleclouddns", "__TLS_GOOGLECLOUDDNS_B64__", "googleclouddns.caddy"),
     "Route53":        ("route53",        "__TLS_ROUTE53_B64__",        "route53-iam.caddy"),
 }
 
@@ -130,7 +127,7 @@ for prov, want_file in BICEP_EXPECT.items():
     if got_file != want_file:
         errors.append(f"bicep/azure-vm: dnsProvider '{prov}' selects {got_file or var or '???'}, expected {want_file}")
 if not any("bicep" in e for e in errors):
-    notes.append("bicep selects the correct fragment for all 6 providers (route53 = explicit keys)")
+    notes.append(f"bicep selects the correct fragment for all {len(BICEP_EXPECT)} providers (route53 = explicit keys)")
 
 
 # --- 3. CFN: build.sh embeds the right fragments; template selects them; placeholder sets match ---
@@ -165,32 +162,7 @@ if not any("cloudformation" in e for e in errors):
     notes.append("CFN embeds+selects the correct fragment per provider (route53 = instance-role variant)")
 
 
-# --- 4. DigitalOcean: validation set == env map keys == fragments; Caddyfile imports the fragment -
-do_main, do_vars, do_ci = read(DO_MAIN), read(DO_VARS), read(DO_CLOUDINIT)
-allowed = set(re.findall(r'"(\w+)"', re.search(r"contains\(\[([^\]]+)\]", do_vars).group(1))) if re.search(r"contains\(\[([^\]]+)\]", do_vars) else set()
-env_map = dict(re.findall(r'(\w+)\s*=\s*"(\w+)"', re.search(r"dns_env_var\s*=\s*lookup\(\{([^}]+)\}", do_main).group(1))) if re.search(r"dns_env_var\s*=\s*lookup\(\{([^}]+)\}", do_main) else {}
-if allowed != set(env_map):
-    errors.append(f"terraform/digitalocean: dns_provider validation {sorted(allowed)} != dns_env_var map "
-                  f"keys {sorted(env_map)} -- an allowed provider with no env mapping breaks issuance")
-for prov, envk in env_map.items():
-    frag = f"{prov}.caddy"
-    if frag not in CATALOG:
-        errors.append(f"terraform/digitalocean: provider '{prov}' has no caddy-tls/{frag}")
-    elif envk not in CATALOG[frag][1]:
-        errors.append(f"terraform/digitalocean: dns_env_var maps '{prov}' -> {envk}, but {frag} reads "
-                      f"{sorted(CATALOG[frag][1])}")
-if "import /etc/caddy/tls.caddy" not in do_ci:
-    errors.append("terraform/digitalocean/cloud-init.yaml: Caddyfile must 'import /etc/caddy/tls.caddy' "
-                  "(the fragment is written but never consumed otherwise)")
-if "tls_fragment" not in do_ci or "caddy-tls/" not in do_main:
-    errors.append("terraform/digitalocean: no longer loads the caddy-tls fragment via templatefile")
-if re.search(r"\n\s*dns\s+[a-z0-9$]", do_ci):
-    errors.append("terraform/digitalocean/cloud-init.yaml: re-inlines a 'dns <provider>' block")
-if not any("digitalocean" in e for e in errors):
-    notes.append(f"DigitalOcean validation/env-map/fragments agree ({sorted(allowed)}); Caddyfile imports it")
-
-
-# --- 5. compose: tls.caddy active block IS cloudflare.caddy; env parity + coverage ---------------
+# --- 4. compose: tls.caddy active block IS cloudflare.caddy; env parity + coverage ---------------
 canonical_cf = read(f"{TLS_DIR}/cloudflare.caddy").strip()
 for path in (WP_TLS, WPE_TLS):
     active = "\n".join(l for l in read(path).splitlines() if not l.lstrip().startswith("#")).strip()
@@ -198,37 +170,77 @@ for path in (WP_TLS, WPE_TLS):
         errors.append(f"{os.path.relpath(path, REPO)}: active tls block is not identical to caddy-tls/cloudflare.caddy")
 
 
-def caddy_env_keys(path):
-    import yaml
-    doc = yaml.safe_load(read(path))
-    env = (doc.get("services", {}).get("caddy", {}) or {}).get("environment", {})
+def mapping(value, label):
+    """value when it is a YAML mapping; otherwise record a finding and return {} (never crash)."""
+    if isinstance(value, dict):
+        return value
+    errors.append(f"{label}: expected a YAML mapping, found {type(value).__name__}")
+    return {}
+
+
+def sequence(value, label):
+    """value when it is a YAML list ([] when absent); otherwise record a finding and return [] (never crash)."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    errors.append(f"{label}: expected a YAML list, found {type(value).__name__}")
+    return []
+
+
+def env_entries(env):
+    """A Compose environment as (name, value-or-None) pairs: a mapping or a list of NAME=value. Anything
+    else reads as empty, so the keys the caller requires are then reported missing."""
     if isinstance(env, dict):
-        keys = set(env)
-    elif isinstance(env, list):
-        keys = {i.split("=", 1)[0].split(":", 1)[0].strip() for i in env}
-    else:
-        keys = set()
-    return keys
+        return [(str(k), v) for k, v in env.items()]
+    if not isinstance(env, list):
+        return []
+    pairs = []
+    for item in env:
+        name, sep, value = str(item).partition("=")
+        pairs.append((name.strip(), value if sep else None))
+    return pairs
 
 
-all_keys = {k for _, ks in CATALOG.values() for k in ks} | {"GOOGLE_APPLICATION_CREDENTIALS"}
-wp_keys, wpe_keys = caddy_env_keys(WP) & all_keys, caddy_env_keys(WPE) & all_keys
+def load_yaml(text, label):
+    import yaml
+    try:
+        return mapping(yaml.safe_load(text), label)
+    except yaml.YAMLError as err:
+        errors.append(f"{label}: does not parse as YAML ({err})")
+        return {}
+
+
+def caddy_env_keys(path):
+    doc = load_yaml(read(path), os.path.relpath(path, REPO))
+    services = mapping(doc.get("services") or {}, f"{os.path.relpath(path, REPO)} services")
+    env = mapping(services.get("caddy") or {}, f"{os.path.relpath(path, REPO)} caddy").get("environment", {})
+    return {name.split(":", 1)[0].strip() for name, _ in env_entries(env)}
+
+
+all_keys = {k for _, ks in CATALOG.values() for k in ks}
+wp_all, wpe_all = caddy_env_keys(WP), caddy_env_keys(WPE)
+wp_keys, wpe_keys = wp_all & all_keys, wpe_all & all_keys
+for label, keys in (("with-postgres", wp_all), ("with-postgres-external", wpe_all)):
+    if keys & REMOVED_KEYS:
+        errors.append(f"{label}/docker-compose.yml: caddy passes credentials of a removed DNS provider: "
+                      f"{sorted(keys & REMOVED_KEYS)}")
 if wp_keys != wpe_keys:
     errors.append("compose Caddy DNS-01 env block DIVERGES between the two compose files: "
                   f"only-wp={sorted(wp_keys - wpe_keys)} only-wpe={sorted(wpe_keys - wp_keys)}")
 else:
     notes.append(f"compose env provider keys match across both files ({len(wp_keys)} keys)")
-# every env key the compose/bicep/CFN fragments need must be in the compose block (GODADDY is DO-only).
-need = {k for f, (_, ks) in CATALOG.items() if f != "godaddy.caddy" for k in ks}
+# every env key the compose/bicep/CFN fragments need must be in the compose block.
+need = {k for _, ks in CATALOG.values() for k in ks}
 missing = sorted(need - wpe_keys)
 if missing:
     errors.append(f"compose caddy env block is missing fragment env keys: {missing}")
 
 
-# --- 6. auto-DNS (dynamic-dns.caddy): the caddy-dynamicdns wiring moves together everywhere -------
+# --- 5. auto-DNS (dynamic-dns.caddy): the caddy-dynamicdns wiring moves together everywhere -------
 # DnsAutoRecords=Auto renders a `dynamic_dns { … }` block into /opt/broch/dynamic-dns.caddy, imported
 # by the Caddyfile's GLOBAL options block. caddy fetches the IP to advertise from broch
-# (ip_source simple_http http://broch:8080/internal/public-ip); the appliances seed broch with the
+# (ip_source simple_http http://localhost:8080/internal/public-ip); the appliances seed broch with the
 # platform IP via BROCH_PUBLIC_IP -> API__PUBLICIP. Five things must stay in lockstep or auto-DNS
 # silently no-ops or boot-fails on the un-updated path (the appliance embeds ONE compose per mode):
 DDNS_DIRS = ["with-postgres", "with-postgres-external"]
@@ -265,7 +277,7 @@ for d in DDNS_DIRS:
         errors.append(f"{d}/Caddy.Dockerfile: does not compile in {DDNS_MODULE} "
                       "(escape-hatch build boot-fails on the dynamic_dns option)")
     # (d) broch must receive the seeded IP via the exact BROCH_PUBLIC_IP -> API__PUBLICIP mapping, or
-    #     caddy's ip_source (http://broch:8080/internal/public-ip) gets no IP and no records are written.
+    #     caddy's ip_source (http://localhost:8080/internal/public-ip) gets no IP and no records are written.
     if BROCH_IP_MAP not in compose:
         errors.append(f"{d}/docker-compose.yml: broch service must map `{BROCH_IP_MAP}...}}` -- key "
                       "presence alone is not enough; a wrong value means the BROCH_PUBLIC_IP seed never "
@@ -276,6 +288,216 @@ if DDNS_IMPORT in read(f"{REPO}/docker-compose/with-postgres-byo-cert/Caddyfile"
                   "no DNS credential -- remove it (records can never be managed there)")
 if len(errors) == ddns_before:
     notes.append("auto-DNS fragment moves in lockstep (byte-identical, import+mount, dockerfile, seed key, byo-excluded)")
+
+
+# --- 6. Developer Access: the caddy access-site writer and the access-cert bridge move together ----
+# Both scripts are copied into with-postgres-external (the VM appliances embed the two compose files
+# whole). A fix to one copy that misses the other leaves that shape issuing, or copying, the Access
+# certificate differently.
+ACCESS_IMPORT = "import /etc/caddy/access.caddy"
+ACCESS_VOLUME = "access_cert:/run/broch-access-cert:ro"
+# The bridge reads Caddy's storage read-only and writes only the volume broch mounts; its script
+# hard-codes these container paths, so the mounts move with it. The managed variants take only
+# Caddy's certificate: a certificate of your own is with-postgres-byo-cert's job, so no ./certs
+# mount, supplied-pair path or BROCH_ACCESS_AUTO_CERT switch may come back here.
+BRIDGE_VOLUMES = {"caddy_data:/caddy-data:ro", "access_cert:/out"}
+SUPPLIED_PAIR_MARKERS = ("BROCH_ACCESS_AUTO_CERT", "/etc/caddy/certs", "/byo", "certs/access")
+CADDY_STORAGE = "caddy_data:/data"
+# Broch reads the Access domain from the same .env value as Caddy and the bridge.
+ACCESS_DOMAIN_ENV = ("API__ACCESSDOMAINNAME", "${BROCH_ACCESS_DOMAIN:-}")
+access_before = len(errors)
+
+
+def compose_services(text, label):
+    services = mapping(load_yaml(text, label).get("services") or {}, f"{label} services")
+    # A service that is not a mapping is reported and then read as absent.
+    return {name: mapping(service or {}, f"{label} service {name}") for name, service in services.items()}
+
+
+def env_names(service):
+    return {name for name, _ in env_entries(service.get("environment"))}
+
+
+def env_value(service, key):
+    return next((value for name, value in env_entries(service.get("environment")) if name == key), None)
+
+
+def group_ids(service, label, name):
+    return {str(g) for g in sequence(service.get("group_add"), f"{label}: {name} group_add")}
+
+
+def short_volumes(service, label, name):
+    """The service's short-syntax volume strings; any other entry (long syntax) is a finding."""
+    entries = sequence(service.get("volumes"), f"{label}: {name} volumes")
+    for entry in entries:
+        if not isinstance(entry, str):
+            errors.append(f"{label}: {name} has a volume entry this guard cannot check ({entry!r}); "
+                          "use the short `source:target[:ro]` form")
+    return {entry for entry in entries if isinstance(entry, str)}
+
+
+def script(service, field):
+    value = service.get(field)
+    return value[2] if isinstance(value, list) and len(value) == 3 and value[:2] == ["/bin/sh", "-c"] else None
+
+
+shapes = {"with-postgres": (compose_services(read(WP), "with-postgres/docker-compose.yml"), "broch"),
+          "with-postgres-external": (compose_services(read(WPE), "with-postgres-external/docker-compose.yml"), "broch")}
+canonical = shapes["with-postgres"][0]
+for label, (services, broch_name) in shapes.items():
+    caddy, bridge, broch = (services.get(name, {}) or {} for name in ("caddy", "access-cert", broch_name))
+    for service, field, what in ((caddy, "command", "caddy access-site writer"), (bridge, "entrypoint", "access-cert bridge")):
+        mine, want = script(service, field), script(canonical.get("caddy" if service is caddy else "access-cert", {}), field)
+        if mine is None:
+            errors.append(f"{label}: the {what} is missing or not a /bin/sh -c script")
+        elif mine != want:
+            errors.append(f"{label}: the {what} differs from docker-compose/with-postgres's (keep every copy identical)")
+    for name, service, keys in (("caddy", caddy, {"BROCH_ACCESS_DOMAIN", "BROCH_WILDCARD_HOSTNAME"}),
+                                ("access-cert", bridge, {"BROCH_ACCESS_DOMAIN", "BROCH_WILDCARD_HOSTNAME"})):
+        if keys - env_names(service):
+            errors.append(f"{label}: {name} service lacks {sorted(keys - env_names(service))} in its environment")
+    # The bridge compares the Access domain with the Share host Caddy serves, so it must read the
+    # same .env values Caddy does: with BROCH_ACCESS_DOMAIN equal to the Share host its glob would
+    # otherwise match Caddy's Share wildcard certificate and copy the Share key into access_cert.
+    for key in ("BROCH_ACCESS_DOMAIN", "BROCH_WILDCARD_HOSTNAME"):
+        if bridge and env_value(bridge, key) != env_value(caddy, key):
+            errors.append(f"{label}: access-cert sets {key} to {env_value(bridge, key)!r}, but caddy sets it to "
+                          f"{env_value(caddy, key)!r} (the bridge must compare the same values Caddy uses)")
+    if bridge and bridge.get("init") is not True:
+        errors.append(f"{label}: access-cert needs `init: true`, or each stop waits out the 10 s timeout")
+    caddy_volumes, broch_volumes = short_volumes(caddy, label, "caddy"), short_volumes(broch, label, broch_name)
+    bridge_volumes = short_volumes(bridge, label, "access-cert")
+    if bridge and bridge_volumes != BRIDGE_VOLUMES:
+        errors.append(f"{label}: access-cert volumes {sorted(bridge_volumes)} != {sorted(BRIDGE_VOLUMES)} "
+                      "(Caddy's storage read-only, the access_cert volume read-write)")
+    if CADDY_STORAGE not in caddy_volumes:
+        errors.append(f"{label}: caddy must keep its storage in {CADDY_STORAGE}, the volume the bridge reads")
+    if "10443" not in group_ids(broch, label, broch_name) or ACCESS_VOLUME not in broch_volumes:
+        errors.append(f"{label}: {broch_name} must have group_add 10443 and mount {ACCESS_VOLUME} (the bridge's output)")
+    for name, service, volumes in (("caddy", caddy, caddy_volumes), ("access-cert", bridge, bridge_volumes)):
+        text = " ".join([script(service, "command") or "", script(service, "entrypoint") or "", *sorted(env_names(service)),
+                         *sorted(volumes)])
+        found = [m for m in SUPPLIED_PAIR_MARKERS if m in text]
+        if found:
+            errors.append(f"{label}: {name} still carries the supplied-certificate path ({', '.join(found)}); the managed "
+                          "variants take only Caddy's certificate (use with-postgres-byo-cert for your own)")
+    if env_value(broch, ACCESS_DOMAIN_ENV[0]) != ACCESS_DOMAIN_ENV[1]:
+        errors.append(f"{label}: {broch_name} must set {ACCESS_DOMAIN_ENV[0]} to {ACCESS_DOMAIN_ENV[1]}, the .env value "
+                      "Caddy and the bridge read")
+for d in DDNS_DIRS:
+    if ACCESS_IMPORT not in read(f"{REPO}/docker-compose/{d}/Caddyfile"):
+        errors.append(f"{d}/Caddyfile: missing '{ACCESS_IMPORT}' (the Access certificate is never issued)")
+# byo-cert has no DNS credential, so an Access site there could only fail its ACME order.
+if ACCESS_IMPORT in read(f"{REPO}/docker-compose/with-postgres-byo-cert/Caddyfile"):
+    errors.append("with-postgres-byo-cert/Caddyfile: imports the Access site, but byo-cert has no DNS credential")
+byo = compose_services(read(f"{REPO}/docker-compose/with-postgres-byo-cert/docker-compose.yml"), "with-postgres-byo-cert")
+if "10443" not in group_ids(byo.get("broch", {}) or {}, "with-postgres-byo-cert", "broch"):
+    errors.append("with-postgres-byo-cert/docker-compose.yml: broch must have group_add 10443 for the supplied Access key")
+if env_value(byo.get("broch", {}) or {}, ACCESS_DOMAIN_ENV[0]) != ACCESS_DOMAIN_ENV[1]:
+    errors.append(f"with-postgres-byo-cert/docker-compose.yml: broch must set {ACCESS_DOMAIN_ENV[0]} to {ACCESS_DOMAIN_ENV[1]}")
+if len(errors) == access_before:
+    notes.append("Developer Access writer + bridge identical in both copies and Caddy-only; env, init, group, mounts, Broch's Access domain and imports agree")
+
+
+# --- 7. Shared network namespace: caddy and broch join a do-nothing netns service -----------------
+# Caddy reaches broch on loopback, so broch trusts it as its proxy with no setting, and broch's port is
+# reachable from nowhere else. The namespace belongs to a container that runs nothing: owned by caddy
+# or broch instead, the site stays down after that container restarts until the stack is recreated.
+# The compose boot test's Docker-daemon restart proves the shape survives a reboot; this keeps every
+# compose file, Caddyfile and appliance auto-DNS renderer in that shape.
+NETNS = "netns"
+NETNS_JOIN = "service:netns"
+NETNS_PORTS = {"80:80", "443:443", "443:443/udp"}
+BROCH_URLS = "http://localhost:8080"
+UPSTREAM = "reverse_proxy localhost:8080 {"
+PUBLIC_IP_URL = "http://localhost:8080/internal/public-ip"
+OLD_UPSTREAM = "broch:8080"
+# Caddy's admin API can rewrite its whole config, and its default, localhost:2019, is reachable from
+# broch in this namespace. Every Caddyfile keeps it on a socket in Caddy's own config volume.
+ADMIN_LINE = "admin unix//config/caddy-admin.sock"
+# It runs only `sleep`, as nobody, with no capabilities and a read-only root.
+NETNS_FIXED = {"command": ["sleep", "infinity"], "user": "65534:65534", "cap_drop": ["ALL"], "read_only": True}
+netns_images = set()
+netns_before = len(errors)
+
+
+def dependency_names(service, label, name):
+    deps = service.get("depends_on")
+    if isinstance(deps, dict):
+        return set(deps)
+    return {str(d) for d in sequence(deps, f"{label}: {name} depends_on")}
+
+
+def admin_lines(text):
+    """The active lines of a piece of Caddy config that name the admin option."""
+    return [line.strip() for line in text.splitlines() if re.match(r'\s*"?admin"?(\s|$)', line)]
+
+
+for d in ("with-postgres", "with-postgres-byo-cert", "with-postgres-external"):
+    label = f"{d}/docker-compose.yml"
+    services = compose_services(read(f"{REPO}/docker-compose/{d}/docker-compose.yml"), label)
+    owner = services.get(NETNS)
+    if not owner:
+        errors.append(f"{label}: no `{NETNS}` service owns the network namespace caddy and broch share")
+    else:
+        if owner.get("network_mode") is not None:
+            errors.append(f"{label}: {NETNS} must keep its own network (it owns the namespace)")
+        if owner.get("restart") != "unless-stopped" or owner.get("init") is not True:
+            errors.append(f"{label}: {NETNS} needs `restart: unless-stopped` (it comes back after a reboot) and "
+                          "`init: true` (a stop does not wait out the 10 s timeout)")
+        ports = {str(p) for p in sequence(owner.get("ports"), f"{label}: {NETNS} ports")}
+        if ports != NETNS_PORTS:
+            errors.append(f"{label}: {NETNS} publishes {sorted(ports)}, not {sorted(NETNS_PORTS)}")
+        for field, want in NETNS_FIXED.items():
+            if owner.get(field) != want:
+                errors.append(f"{label}: {NETNS} must set `{field}: {want!r}`, not {owner.get(field)!r} "
+                              "(keep the do-nothing owner the same in every copy)")
+        netns_images.add(str(owner.get("image")))
+    for name in ("caddy", "broch"):
+        service = services.get(name) or {}
+        if service.get("network_mode") != NETNS_JOIN:
+            errors.append(f"{label}: {name} must use `network_mode: {NETNS_JOIN}`")
+        if NETNS not in dependency_names(service, label, name):
+            errors.append(f"{label}: {name} must depend on {NETNS}")
+        for field in ("ports", "expose", "networks", "hostname"):
+            if field in service:
+                errors.append(f"{label}: {name} sets `{field}`, which a service in {NETNS}'s namespace cannot have")
+    for name, service in services.items():
+        if name != NETNS and service.get("ports"):
+            errors.append(f"{label}: {name} publishes ports; only {NETNS} publishes them")
+        if name != "caddy" and any(v.split(":", 1)[0] == "caddy_config" for v in short_volumes(service, label, name)):
+            errors.append(f"{label}: {name} mounts caddy_config, which holds Caddy's admin socket; only caddy may")
+    broch = services.get("broch") or {}
+    if env_value(broch, "ASPNETCORE_URLS") != BROCH_URLS:
+        errors.append(f"{label}: broch must listen on {BROCH_URLS} (loopback: caddy is its one client), "
+                      f"not {env_value(broch, 'ASPNETCORE_URLS')!r}")
+    if "API__TRUSTEDPROXYCIDRS" in env_names(broch):
+        errors.append(f"{label}: broch sets API__TRUSTEDPROXYCIDRS; caddy is a loopback proxy, which broch "
+                      "trusts by default, and a seed would also trust every other address in it")
+    caddyfile = read(f"{REPO}/docker-compose/{d}/Caddyfile")
+    if UPSTREAM not in caddyfile or OLD_UPSTREAM in caddyfile:
+        errors.append(f"{d}/Caddyfile: the upstream must be `{UPSTREAM}`, with no `{OLD_UPSTREAM}`")
+    # The global options block, plus the auto-DNS fragment it imports: a line anywhere else sets nothing.
+    options = re.search(r"^\{\n(.*?)^\}", caddyfile, re.M | re.S)
+    fragment = read(f"{REPO}/docker-compose/{d}/dynamic-dns.caddy") if d in DDNS_DIRS else ""
+    found = admin_lines((options.group(1) if options else "") + fragment)
+    if found != [ADMIN_LINE]:
+        errors.append(f"{d}/Caddyfile: the global options must set `{ADMIN_LINE}` and no other admin address, "
+                      f"found {found} (the default is TCP, reachable from broch)")
+if len(netns_images) > 1:
+    errors.append(f"the {NETNS} service's image differs between the compose files: {sorted(netns_images)}")
+for d in DDNS_DIRS:
+    if OLD_UPSTREAM in read(f"{REPO}/docker-compose/{d}/dynamic-dns.caddy"):
+        errors.append(f"{d}/dynamic-dns.caddy: broch is at {PUBLIC_IP_URL}, not {OLD_UPSTREAM}")
+for path in (f"{REPO}/bicep/azure-vm/cloud-init.yaml", CFN):
+    text = read(path)
+    if PUBLIC_IP_URL not in text or OLD_UPSTREAM in text:
+        errors.append(f"{os.path.relpath(path, REPO)}: the auto-DNS renderer must fetch {PUBLIC_IP_URL} "
+                      f"(caddy shares broch's namespace), with no `{OLD_UPSTREAM}`")
+if len(errors) == netns_before:
+    notes.append("caddy and broch share the netns namespace in every compose file; only netns publishes ports; "
+                 "broch on loopback with no trusted-proxy seed; Caddyfiles and auto-DNS renderers use localhost:8080; "
+                 "Caddy's admin API is on its Unix socket")
 
 
 # --- report ----------------------------------------------------------------------------------

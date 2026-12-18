@@ -1,9 +1,14 @@
-# Deploy-surface lint — structural redeploy-safety and customer-template invariants
-# (the rule list lives in scripts/deploy-lint.py's docstring). Credential-free and
-# runnable from any fork.
+# Deploy-surface lint: structural redeploy-safety and customer-template invariants (the rule list
+# lives in scripts/deploy-lint.py's docstring), cfn-lint and a strict parse of the CloudFormation
+# templates, and the cloud-init ASCII guard. One job, so every check here is part of the one required
+# status check `deploy-lint`. Credential-free and runnable from any fork: no cloud provider is called,
+# no resources are created.
 name: "Verify / Deploy lint"
 run-name: "Verify deploy lint / ${{ github.event_name == 'pull_request' && format('PR to {0}', github.base_ref) || github.ref_name }}"
 
+# No paths filter on pull_request: a path-filtered workflow never reports on PRs outside its paths, so
+# a ruleset that requires this job would leave such PRs blocked forever. The job is fast; run it on
+# every PR.
 on:
   pull_request:
   push:
@@ -23,7 +28,92 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run deploy lint
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      # Pinned so a new release cannot turn this gate red on an unrelated PR; cfn-lint matches the
+      # pinned local tooling, so a local run agrees with CI; PyYAML is the lowest version cfn-lint 1.51.5
+      # accepts (pyyaml>=6.0.3). Bump deliberately, cfn-lint and PyYAML together.
+      - name: Install cfn-lint and PyYAML
+        run: python3 -m pip install --quiet cfn-lint==1.51.5 pyyaml==6.0.3
+
+      # Renders the deployable template and the published variants (cloudformation/aws-vm/dist/).
+      - name: Build published variants
         run: ./cloudformation/aws-vm/build.sh
+      # Includes the pin check: every image pin site matches scripts/BROCH_VERSION
+      # (bump-broch-version.py --check).
       - name: Check deploy invariants
         run: python3 scripts/deploy-lint.py
+      - name: Check variant generator invariants
+        if: ${{ !cancelled() }}
+        run: python3 scripts/generate_aws_variant.py --self-test
+
+      # The CloudFormation appliance has no provider-native validate command the way the Bicep
+      # template does (`az bicep build`), so cfn-lint fills that role: bad !Ref/!Sub/!GetAtt, malformed
+      # Fn::Sub variables (a stray ${...} in a UserData comment), unresolved Conditions or Rules, and
+      # resource-schema errors, before a customer's `aws cloudformation deploy` is the first to find
+      # them. Lints the source and each published variant (the manifest is YAML but not a template).
+      - name: Lint CloudFormation templates
+        if: ${{ !cancelled() }}
+        run: |
+          mapfile -t templates < <(find cloudformation -name '*.yaml' ! -name published_variants.yaml | sort)
+          cfn-lint "${templates[@]}"
+
+      # cloud-init's YAML loader rejects multi-byte UTF-8 in user_data / customData: a stray em-dash
+      # surfaces as 'unacceptable character #x0080' and the ENTIRE cloud-config is silently discarded,
+      # booting bare Ubuntu while the deploy still goes green. No validate command executes cloud-init,
+      # so scan every cloud-init file in the repo and keep them pure ASCII.
+      - name: Reject non-ASCII bytes in cloud-init files
+        if: ${{ !cancelled() }}
+        run: |
+          if grep -rlP "[^\x00-\x7F]" --include='cloud-init*.yaml' . > /dev/null; then
+            echo "::error::Non-ASCII characters in cloud-init file(s). See lines below:"
+            grep -rnP "[^\x00-\x7F]" --include='cloud-init*.yaml' .
+            exit 1
+          fi
+          echo "cloud-init files are ASCII-clean."
+
+      # cfn-lint's YAML loader is MORE PERMISSIVE than AWS CloudFormation's parser: an unquoted `?`,
+      # `:`, `#`, or `,` inside a `{ default: ... }` flow scalar passes cfn-lint but is rejected at
+      # CreateChangeSet, and nothing per-PR exercises a real deploy. PyYAML's parser has AWS's
+      # strictness, so strict-parsing the RENDERED templates (build.sh output, what a customer deploys)
+      # reproduces AWS's parse error per PR, cloud-free. CFN short-form intrinsics (!Ref/!Sub/!If ...)
+      # are legal YAML local tags that SafeLoader alone would reject, so a pass-through
+      # multi-constructor accepts them while keeping the strict parse.
+      - name: Strict-parse every published template (PyYAML = AWS parser strictness)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PY'
+          import subprocess
+
+          import yaml
+
+          class StrictCfnLoader(yaml.SafeLoader):
+              pass
+
+          def cfn_tag(loader, tag_suffix, node):
+              # Accept CloudFormation short-form intrinsics; the value itself is irrelevant, only
+              # the strict PARSE matters here.
+              if isinstance(node, yaml.ScalarNode):
+                  return loader.construct_scalar(node)
+              if isinstance(node, yaml.SequenceNode):
+                  return loader.construct_sequence(node)
+              return loader.construct_mapping(node)
+
+          StrictCfnLoader.add_multi_constructor('!', cfn_tag)
+
+          names = ['template.yaml'] + subprocess.check_output(
+              ['python3', 'scripts/generate_aws_variant.py', '--list'], text=True).splitlines()
+          for name in names:
+              path = 'cloudformation/aws-vm/dist/' + name
+              with open(path) as f:
+                  tpl = yaml.load(f, Loader=StrictCfnLoader)
+              print(f'{path}: strict YAML parse OK')
+              # Cloud-init rejects the whole runcmd module if one item is a mapping.
+              ud = tpl['Resources']['Instance']['Properties']['UserData']['Fn::Base64']['Fn::Sub'][0]
+              cfg = yaml.safe_load(ud)
+              bad = [i for i, item in enumerate(cfg['runcmd']) if not isinstance(item, (str, list))]
+              if bad:
+                  raise SystemExit(f'{path}: UserData runcmd item(s) {bad} are not commands')
+              print(f"{path}: {len(cfg['runcmd'])} runcmd items, all commands")
+          PY

@@ -2,9 +2,9 @@
 
 Broch on a single **EC2 instance**, deployed with CloudFormation. The AWS analog of [`bicep/azure-vm`](../../bicep/azure-vm/) — it runs the canonical [`with-postgres-external` + Caddy compose stack](../../docker-compose/with-postgres-external/) **verbatim** (UserData base64-embeds it at build time, so the box runs the same bytes as a docker-direct deploy).
 
-With Route 53 (the default), Caddy obtains a wildcard HTTPS certificate using the **instance's IAM role**. The stack creates the zone-scoped role, so you enter no DNS token and make no post-deploy role grant. Cloudflare, Google Cloud DNS, and DigitalOcean are also supported with provider credentials, or you can bring your own certificate.
+With Route 53 (the default), Caddy obtains a wildcard HTTPS certificate using the **instance's IAM role**. The stack creates the zone-scoped role, so you enter no DNS token and make no post-deploy role grant. Cloudflare is also supported with an API token. Certificates are always managed by Caddy; to use a certificate of your own, deploy [Docker Compose `with-postgres-byo-cert`](../../docker-compose/with-postgres-byo-cert/) instead.
 
-Bring a domain you control and an identity provider app. The AWS console guides you through the database, DNS, and network choices.
+Bring a domain you control and an identity provider app; you set up sign-in in the app after the deploy ([Sign-in setup](#sign-in-setup)). The AWS console guides you through the database, DNS, and network choices.
 
 ## What this provisions
 
@@ -13,7 +13,7 @@ Bring a domain you control and an identity provider app. The AWS console guides 
 internet ─ 80/443/443udp ─▶ EC2 instance — Elastic IP, SG       │
                           │   caddy — wildcard TLS, ACME DNS-01 │
                           │     ↳ instance IAM role → Route 53  │
-                          │     ↳ HTTP ─▶ broch (8080, internal)│
+                          │     ↳ HTTP ─▶ broch (localhost:8080)│
                           └──────────────────┬──────────────────┘
                                              │ TCP:5432 (SSL)
                                              ▼
@@ -23,65 +23,58 @@ internet ─ 80/443/443udp ─▶ EC2 instance — Elastic IP, SG       │
                           ╚════════════════════════════════════╝
 ```
 
+Caddy and broch share the network namespace of a do-nothing `netns` container, so broch listens only on localhost. To restart the whole stack, run `sudo systemctl restart broch`; never `docker compose restart` or a restart of `netns` alone, which leaves Caddy and broch in the old namespace and the site down until `sudo systemctl restart broch`. Restarting `broch` or `caddy` by name is fine.
+
 - An Ubuntu 24.04 EC2 instance (default `t4g.small`, ARM64; the broch image is multi-arch). The AMI comes from Canonical's SSM path for one pinned release, so there's no per-region AMI table and a stack update never swaps the image (and replaces the instance) on its own. The instance patches itself with Ubuntu's unattended upgrades.
 - An **Elastic IP** — the stable address the A records point at, kept across instance replacement. First boot waits for CloudFormation to attach it before it talks to any database. To use an address you already allocated (and allow-listed), set `ElasticIpAllocationId` and `ElasticIpAddress`.
 - A security group: HTTP (80) + HTTPS/HTTP-3 (443 tcp+udp) from the internet. SSH (22) is **closed by default**; set `SshAllowedCidr` for break-glass, or use **SSM Session Manager** (no SSH).
-- An **instance IAM role**: Route 53 (scoped to your zone) for DNS-01, read-only on the secrets this stack creates (and, with a bring-your-own certificate in your own secrets, on exactly those secrets), and `AmazonSSMManagedInstanceCore` for break-glass.
-- A small **Lambda function** and its IAM role (describe-instances plus its own logs) that waits for the instance to be running before CloudFormation attaches the Elastic IP. Its log group (under `/aws/lambda/<stack>-…`) is created by Lambda and outlives the stack — see [Teardown](#teardown).
-- `NewServer`: a private, encrypted **RDS Postgres** reachable only from the instance SG; its password is generated into Secrets Manager.
+- An **instance IAM role**: Route 53 (scoped to your zone) for DNS-01, read-only on the secrets this stack creates (in `ExistingServer` mode it also deletes the database admin password's secret, once), and `AmazonSSMManagedInstanceCore` for break-glass.
+- Two small **Lambda functions** sharing one IAM role (describe-instances plus their own logs): one waits for the instance to be running before CloudFormation attaches the Elastic IP; the other refuses a stack update that would replace the data volume (see [Updating the stack](#updating-the-stack)). Their log groups (under `/aws/lambda/<stack>-…`) are created by Lambda and outlive the stack — see [Teardown](#teardown).
+- An encrypted **EBS data volume** in `DataVolumeAz`, mounted at `/var/lib/docker/volumes`, which holds Docker's named volumes: Caddy's certificates and ACME account in every database mode, and Postgres's data in `Local` mode. So a replaced instance keeps its certificates, and serves them until they expire even while issuance is unavailable (see [Recovering](#recovering-an-existing-installation)). It is 4 GiB except in `Local` mode.
+- `NewServer`: a private, encrypted **RDS Postgres** reachable only from the instance SG; its master password and the password of `broch_app`, the role Broch runs as, are generated into Secrets Manager.
 - Your **`BROCH_MASTER_KEY`**, Broch's at-rest encryption root, in Secrets Manager so the instance can read it at boot. The stack generates it unless you supply `BrochMasterKey`. It is born in your account and Broch never sees it, so **save a copy** after the deploy (see [The master key](#the-master-key)).
-- With `DnsAutoRecords=Auto` (the default): apex + wildcard **A records** pointing at the Elastic IP, created for you — natively on `Route53` (created with the stack, deleted with it), or via `caddy-dynamicdns` on Cloudflare/GoogleCloudDns/DigitalOcean. With `DnsAutoRecords=Manual` (or `CertMode=Byo`), point the apex + wildcard A records at the `PublicIp` output yourself.
+- A generated **setup token** in Secrets Manager, which the instance reads at first boot and you read with your own AWS credentials to set sign-in up in the app (see [Sign-in setup](#sign-in-setup)).
+- With `DnsSubzone=Create` only: a public **Route 53 hosted zone** for the Broch host, which you delegate with NS records (see [A Route 53 zone for Broch only](#a-route-53-zone-for-broch-only--dnssubzonecreate)).
+- With `DnsAutoRecords=Auto` (the default): apex + wildcard **A records** pointing at the Elastic IP, created for you — natively on `Route53` (created with the stack, deleted with it), or via `caddy-dynamicdns` on Cloudflare. With `DnsAutoRecords=Manual`, point the apex + wildcard A records at the `PublicIp` output yourself.
 
 License and telemetry are configured **in-app** (Admin UI) after first sign-in — not at deploy.
+
+**Log files.** When you turn the log file on in the admin app, Broch writes it to `/var/log/broch` on the instance's **30 GB root volume** (`.env` sets `BROCH_LOG_VOLUME=/var/log/broch`), never to the data volume, so logs never take the database's or Caddy's space. Broch starts a new file each day and at 256 MB, and keeps at most 31 files and none older than 31 days: about 8 GB. The log files share the root volume with the OS, Docker's images and containers and the swapfile. A server that logs more than 256 MB a day starts more than one file a day, so its files cover fewer than 31 days: to keep a longer history, ship logs to a collector (Datadog, OTLP or Application Insights, also set in the app). The directory is on the instance, so an instance replacement starts it empty.
 
 ## Prerequisites
 
 - AWS credentials that can create EC2 / IAM / RDS / Route 53 / Secrets Manager / EIP / Lambda (a least-privilege deployer also needs `iam:PassRole` for the stack's roles). For the CLI deploy, also an **S3 bucket** in the target region for staging the template (the built template is over CloudFormation's 51,200-byte inline limit); [Launch Stack](#launch-stack-one-click) needs none.
-- A **public subnet** for `InstanceSubnetId`: a route to an internet gateway **and** auto-assign public IPv4 enabled (the default VPC's subnets qualify; custom public subnets often have auto-assign off). First boot installs packages and calls the EC2 API from the auto-assigned address before CloudFormation attaches the Elastic IP, and a NAT-routed subnet can't serve the Elastic IP inbound.
+- A **public subnet** for `InstanceSubnetId`: a route to an internet gateway **and** auto-assign public IPv4 enabled (the default VPC's subnets qualify; custom public subnets often have auto-assign off), and its Availability Zone for `DataVolumeAz` (`aws ec2 describe-subnets --subnet-ids <id> --query 'Subnets[0].AvailabilityZone'`). First boot installs packages and calls the EC2 API from the auto-assigned address before CloudFormation attaches the Elastic IP, and a NAT-routed subnet can't serve the Elastic IP inbound.
 - With `DatabaseMode=ExistingDatabase` or `ExistingServer`: the database must accept Postgres from the instance **before** you deploy, or the stack rolls back (broch can't reach healthy without it).
   - **Same (or a peered) VPC:** allow the `InstanceSubnetId` CIDR, or the instance's security group. `ExistingServer` requires this: it opens Postgres on your `DbServerSecurityGroupId` to the instance's security group, which only works within a VPC or across a peering.
-  - **Outside the VPC** (`ExistingDatabase`): allocate an Elastic IP first (`aws ec2 allocate-address --domain vpc`), allow-list that address on the database, and pass it as `ElasticIpAllocationId` + `ElasticIpAddress`. First boot waits for CloudFormation to attach it before any database traffic, so the allow-list covers the whole deploy. It fails fast if the address doesn't match the allocation, or if the address is attached to something else. (A stack-allocated EIP can't be allow-listed in advance, since it doesn't exist until the deploy starts.) An instance **replacement** with this external database setup is unsupported; recover by delete and re-create instead (see [Recovering](#recovering-an-existing-installation)).
-- A DNS zone for your `DnsZone`. If you choose the default `DnsProvider=Route53`, enter its hosted zone ID, including when you bring your own certificate. For automatic certificates with Cloudflare, Google Cloud DNS, or DigitalOcean, enter that provider's credential in its section. With a bring-your-own certificate, create the Broch hostname and wildcard A records yourself; provider credentials are not needed.
-- A **Let's Encrypt contact email** for `AcmeEmail`. **Required** in every `CertMode` (unused when you bring your own certificate, but the stack still needs it) — a blank value fails stack creation instead of booting an instance whose Caddy can't start.
-- An **identity provider** app (Auth0, Entra ID, Okta, or any OIDC) — Broch has no local login. Register it as a **confidential (web) client with a client secret**: Broch exchanges the sign-in code server-side, so `AuthClientSecret` is required and a public/SPA app won't work. Register the callback `https://<ShareSubdomain>.<DnsZone>/auth/callback`. Auth0 also needs an **API** (its Identifier is `AuthAudience`), with the Broch application authorized for **User Access** on the API's **Application Access** tab — an API that requires that grant rejects every sign-in without it. See the [identity-provider guides](https://broch.io/docs/identity-providers/).
+  - **Outside the VPC** (`ExistingDatabase`): allocate an Elastic IP first (`aws ec2 allocate-address --domain vpc`), allow-list that address on the database, and pass it as `ElasticIpAllocationId` + `ElasticIpAddress`. First boot waits for CloudFormation to attach it before any database traffic, so the allow-list covers the whole deploy. It fails fast if the address doesn't match the allocation, or if the address is attached to something else. (A stack-allocated EIP can't be allow-listed in advance, since it doesn't exist until the deploy starts.)
+- A DNS zone for your `DnsZone`, on Route 53 or Cloudflare. With the default `DnsProvider=Route53`, enter its hosted zone ID; with Cloudflare, an API token for the zone. Caddy uses it to issue and renew every certificate. Or, with `DnsSubzone=Create`, no zone or token at all: the stack creates a Route 53 zone for the Broch host, and you add four NS records at your domain's DNS provider. With Developer Access, the zone must hold the Access names as well as the Broch host (see [Developer Access](#developer-access-optional)).
+- A **Let's Encrypt contact email** for `AcmeEmail`. **Required** — a blank value fails stack creation instead of booting an instance whose Caddy can't start.
+- An **identity provider** app (Auth0, Entra ID, Okta, or any OIDC) — Broch has no local login. Register it as a **confidential (web) client with a client secret**: Broch exchanges the sign-in code server-side, so a public/SPA app won't work. The sign-in setup page shows the redirect URI to register. Auth0 also needs an **API** (its Identifier is the audience you enter in the app), with the Broch application authorized for **User Access** on the API's **Application Access** tab — an API that requires that grant rejects every sign-in without it. See the [identity-provider guides](https://broch.io/docs/identity-providers/).
 - A Broch license — activated in-app after first sign-in. Buy at [broch.io/pricing](https://broch.io/pricing).
 
 ## Launch Stack (one click)
 
-Choose the identity provider for this deployment. These four preconfigured templates
-are generated from this repository's single `template.yaml`; each shows only its
-provider's identity fields. They default to a new RDS database (`NewServer`) and
-Route 53 DNS. Other database and DNS modes remain available as CloudFormation
-parameters in the same templates. To make your own changes, [build and deploy](#build--deploy)
-from this repository rather than editing a downloaded template.
+The released template is built from this repository's `template.yaml` and defaults
+to a new RDS database (`NewServer`) and Route 53 DNS. Other database and DNS modes
+remain available as CloudFormation parameters. You set up sign-in in the app after
+deployment, with a setup token the stack generates into Secrets Manager ([Sign-in setup](#sign-in-setup)).
+To make your own template changes, [build and deploy it](#build--deploy) from this repository.
 
 CloudFormation shows every parameter section even after you choose a database or DNS
 provider. Start with the domain (leave the master key blank for a new installation: the
 stack generates it), then choose the DNS and database modes.
-Fill in only the sections named for your choices; leave the other provider and database
+Fill in only the sections named for your choices, and `DataVolumeAz`, which every stack needs; leave the other provider and database
 sections at their defaults. For Route 53, enter your hosted zone ID in the dedicated
-Route 53 section. Your identity provider section contains only fields for the launch
-link you selected. The template description repeats this guidance in the AWS console.
+Route 53 section, or set `DnsSubzone` to `Create` and leave it blank.
 
-| Identity provider | Launch Stack (us-east-1) |
-| --- | --- |
-| Microsoft Entra ID (`AzureAd`) | [Launch](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fbroch-deploy-templates.s3.us-east-1.amazonaws.com%2Faws-vm%2Fazuread%2Fshared%2Fshared%2Flatest%2Ftemplate.yaml&stackName=broch) |
-| Okta | [Launch](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fbroch-deploy-templates.s3.us-east-1.amazonaws.com%2Faws-vm%2Fokta%2Fshared%2Fshared%2Flatest%2Ftemplate.yaml&stackName=broch) |
-| Auth0 | [Launch](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fbroch-deploy-templates.s3.us-east-1.amazonaws.com%2Faws-vm%2Fauth0%2Fshared%2Fshared%2Flatest%2Ftemplate.yaml&stackName=broch) |
-| Generic OIDC | [Launch](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fbroch-deploy-templates.s3.us-east-1.amazonaws.com%2Faws-vm%2Foidc%2Fshared%2Fshared%2Flatest%2Ftemplate.yaml&stackName=broch) |
+[Launch Stack (us-east-1)](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fbroch-deploy-templates.s3.us-east-1.amazonaws.com%2Faws-vm%2Fsetup%2Fshared%2Fshared%2Flatest%2Ftemplate.yaml&stackName=broch)
 
-Check the identity provider before creating the stack. Switching templates or changing
-`AuthProvider` on an existing stack does not rewrite the running instance's first-boot
-settings; follow [Recovering an existing installation](#recovering-an-existing-installation)
-to rebuild the instance with the new provider.
-
-Each link reads the latest released variant from S3. In AWS, choose your target region before creating the stack. Leave the S3 template URL as it is: the template is read from us-east-1 wherever the stack goes. Fill in the parameters (the same ones as the CLI deploy below; the [prerequisites](#prerequisites) apply, except the S3 staging bucket), tick the IAM acknowledgement (the stack creates IAM roles: the instance role and the gate function's role), and create the stack. When it completes, save the master key: the stack's **Outputs** tab shows the command that prints it (`MasterKeyBackupCommand`), or open the `MasterKeySecretArn` secret in the Secrets Manager console and choose **Retrieve secret value**.
-
-For Microsoft Entra ID (`AzureAd`), leave `AuthAuthority` blank and supply `AuthInstance` and `AuthTenantId`. Broch 1.36 derives the v2.0 authority. The general template rejects an AzureAd authority override; use the tenant/instance fields instead. Entra v1 cannot supply the signed refresh identity Broch requires.
+The link reads the latest released template from S3. In AWS, choose your target region before creating the stack. Leave the S3 template URL as it is: the template is read from us-east-1 wherever the stack goes. Fill in the domain, DNS, database, data volume and network parameters (the [prerequisites](#prerequisites) apply, except the S3 staging bucket), tick the IAM acknowledgement (the stack creates IAM roles: the instance role and the role its two Lambda functions share), and create the stack. When it completes, save the master key: the stack's **Outputs** tab shows the command that prints it (`MasterKeyBackupCommand`), or open the `MasterKeySecretArn` secret in the Secrets Manager console and choose **Retrieve secret value**.
 
 ## Build & deploy
 
-To deploy from the CLI, or from your own checkout: the committed `template.yaml` carries `__*_B64__` placeholders (the compose file, both Caddyfiles, the per-provider TLS fragments, and the Amazon RDS CA bundle `db-ca/rds-global-bundle.pem`, whose SHA-256 `build.sh` checks before embedding). `build.sh` embeds the canonical assets and writes `dist/template.yaml` plus the four deployable auth variants listed in `published_variants.yaml`. The example below uses `Auth0`:
+To deploy from the CLI, or from your own checkout: the committed `template.yaml` carries `__*_B64__` placeholders (both compose files, the Caddyfile, the per-provider TLS fragments, and the Amazon RDS CA bundle `db-ca/rds-global-bundle.pem`, whose SHA-256 `build.sh` checks before embedding). `build.sh` embeds the canonical assets and writes `dist/template.yaml`, plus a copy under the published name listed in `published_variants.yaml` (`dist/template-setup-shared-shared.yaml`, the file Launch Stack reads):
 
 ```sh
 ./build.sh
@@ -95,7 +88,7 @@ aws s3 mb "s3://$STAGING_BUCKET"
 # different AZs -- `deploy --parameter-overrides` does not use create-stack's `\,` escape.
 # BrochMasterKey is left out: the stack generates the master key into Secrets Manager.
 aws cloudformation deploy \
-  --template-file dist/template-auth0-shared-shared.yaml \
+  --template-file dist/template.yaml \
   --stack-name broch \
   --s3-bucket "$STAGING_BUCKET" \
   --capabilities CAPABILITY_IAM \
@@ -107,10 +100,9 @@ aws cloudformation deploy \
       DbSubnetIds=subnet-aaaa,subnet-bbbb \
       VpcId=vpc-0123456789abcdef0 \
       InstanceSubnetId=subnet-aaaa \
-      AuthProvider=Auth0 AuthClientId=... AuthClientSecret=... \
-      AuthDomain=your-tenant.auth0.com AuthAudience='<your-auth0-api-identifier>'
+      DataVolumeAz=us-east-1a
 
-# URL, the master key's secret, and the command that prints the key:
+# URL, the sign-in setup page and token, the master key's secret, and the command that prints the key:
 aws cloudformation describe-stacks --stack-name broch \
   --query "Stacks[0].Outputs" --output table
 
@@ -120,7 +112,7 @@ aws secretsmanager get-secret-value --secret-id "$(aws cloudformation describe-s
   --query SecretString --output text
 ```
 
-`broch.example.params.json` is a ready-to-edit parameter file (it leaves out `BrochMasterKey`, so a new stack generates the key and a `deploy` update keeps it; add it only for a new stack that reuses a database, and see [The master key](#the-master-key) before using it with `update-stack`): pass it as `--parameter-overrides file://broch.example.params.json` to the `deploy` above, or as `--parameters file://...` to `create-stack`. Use the generated template for its `AuthProvider` value. `create-stack` hits the same size limit, so upload that variant first (`aws s3 cp dist/template-auth0-shared-shared.yaml "s3://$STAGING_BUCKET/template.yaml"`) and pass `--template-url https://<bucket>.s3.<region>.amazonaws.com/template.yaml` rather than `--template-body`, plus `--capabilities CAPABILITY_IAM` (the stack creates IAM roles). (For a console-based deploy of the released template, use [Launch Stack](#launch-stack-one-click); for your own build, create the stack from that same S3 URL.)
+`broch.example.params.json` is a ready-to-edit parameter file (it leaves out `BrochMasterKey`, so a new stack generates the key and a `deploy` update keeps it; add it only for a new stack that reuses a database, and see [The master key](#the-master-key) before using it with `update-stack`): pass it as `--parameter-overrides file://broch.example.params.json` to the `deploy` above, or as `--parameters file://...` to `create-stack`. `create-stack` hits the same size limit, so upload the template first (`aws s3 cp dist/template.yaml "s3://$STAGING_BUCKET/template.yaml"`) and pass `--template-url https://<bucket>.s3.<region>.amazonaws.com/template.yaml` rather than `--template-body`, plus `--capabilities CAPABILITY_IAM` (the stack creates IAM roles). (For a console-based deploy of the released template, use [Launch Stack](#launch-stack-one-click); for your own build, create the stack from that same S3 URL.)
 
 > **First boot takes ~3-10 minutes** — instance provisioning, container pulls, DNS propagation, and Let's Encrypt TLS issuance. `https://<ShareSubdomain>.<DnsZone>` will not load until this finishes; that is **expected, not a failed deploy**. `aws cloudformation deploy` blocks until the box reports healthy (the appliance is ready when `https://<host>/healthz` returns `200`), and the stack **rolls back** rather than reporting a false success if boot never goes healthy. The `Readiness` and `DnsHint` stack outputs restate this and the exact A records to create.
 
@@ -132,24 +124,46 @@ aws secretsmanager get-secret-value --secret-id "$(aws cloudformation describe-s
 
 > **Read first: a blank key is only right for a brand-new database.** On a new stack, a blank `BrochMasterKey` generates a new key, and the template cannot tell whether the database it connects to already holds data (a `Local` snapshot restore is the exception: stack creation fails without the key). Two ways to replace the key by accident:
 >
-> 1. **New stack on an existing database** (`ExistingDatabase`, `ExistingServer`, a `Local` snapshot restore, or a stack you deleted and recreated): enter the saved key as `BrochMasterKey`. With a blank, the new instance boots with a different key and cannot decrypt the old data from its first start: users sign in again and the license re-activates.
+> 1. **New stack on an existing database** (`ExistingDatabase`, `ExistingServer`, a `Local` snapshot restore, or a stack you deleted and recreated): enter the saved key as `BrochMasterKey`. With a blank, the new instance boots with a different key and cannot decrypt the old data from its first start: Broch logs an error, keeps that data and starts unconfigured, in sign-in setup and with no active license. Fix the key rather than setting Broch up again (see [Correct a wrong master key](#correct-a-wrong-master-key)).
 > 2. **Updating a stack whose key you supplied:** keep the existing value. In the console choose **Use existing value**; with `update-stack`, change sets or infrastructure-as-code tools pass `ParameterKey=BrochMasterKey,UsePreviousValue=true`, and do not reuse `broch.example.params.json` unchanged, because it leaves the key out. (A stack whose key the template generated keeps it through an update, but follow the same habit.) On an update nothing breaks at the time: the running instance keeps the key it booted with, and the mistake shows up at the next instance rebuild.
 >
 > A replaced key is recoverable for a while, not lost: a deleted stack's secret is retained, and a replaced value stays readable as `AWSPREVIOUS` until the secret is next written (below).
 
 - **Stack updates and instance rebuilds keep the key.** The secret outlives both, and a rebuilt instance reads it again, so a database that survives the rebuild (RDS, `ExistingDatabase`, `ExistingServer`) keeps working. On an update, keep `BrochMasterKey` at its existing value: the console's **Use existing value**; `aws cloudformation deploy` keeps it when you leave it out of `--parameter-overrides`. **`update-stack`, change sets and infrastructure-as-code tools are different:** pass `ParameterKey=BrochMasterKey,UsePreviousValue=true` explicitly. Leaving it out there sends the empty default, so a stack whose key you supplied gets a newly generated key instead.
 - **A changed key is recoverable only briefly.** Entering a different value, or clearing one you supplied, changes the stored key. The key it replaced stays readable as the secret's previous version only until the secret is next written, so save it now: `aws secretsmanager get-secret-value --secret-id <MasterKeySecretArn> --version-stage AWSPREVIOUS --query SecretString --output text`. The running instance keeps the key it booted with; the next rebuilt instance gets the new one.
-- **A new stack gets a new key.** Deleting the stack keeps the secret (see [Teardown](#teardown)), so the key of a deleted stack stays readable until you delete it. A new stack that reuses the old database (`ExistingDatabase`, `ExistingServer`, or `Local` with `DataVolumeSnapshotId`) needs the saved key as `BrochMasterKey`; for a `Local` snapshot restore, stack creation fails at once without it. With a different key, Broch cannot decrypt what the old key protected (recoverable: users sign in again and the license re-activates, but disruptive).
+- **A new stack gets a new key.** Deleting the stack keeps the secret (see [Teardown](#teardown)), so the key of a deleted stack stays readable until you delete it. A new stack that reuses the old database (`ExistingDatabase`, `ExistingServer`, or `Local` with `DataVolumeSnapshotId`) needs the saved key as `BrochMasterKey`; for a `Local` snapshot restore, stack creation fails at once without it. With a different key, Broch cannot decrypt what the old key protected. It keeps that data, logs an error and starts unconfigured (in sign-in setup, with no active license); start it with the right key and it uses the data again. Fix the key rather than setting Broch up again (see [Correct a wrong master key](#correct-a-wrong-master-key)): under the wrong key, an admin's change to a kept setting (completing sign-in setup, entering, removing or importing a license, entering a logging secret or moving a log destination) replaces the kept value for good.
 - **To supply your own key** instead (for example to store it in your own secret store before the deploy), generate one with `openssl rand -base64 48` and pass it as `BrochMasterKey`. It needs at least 32 characters, with no single quote or line break, and must not end with a backslash. Stacks deployed before the stack could generate the key keep the key they were given.
+
+### Correct a wrong master key
+
+This applies to Broch 2.1.0 and later. Suspect a wrong key if you already set sign-in up, Broch asks for a setup token anyway, and its log says a client secret could not be decrypted. Check the log in a Session Manager shell (`SsmCommand` output). The command prints the container's state first, then the last matching log line if there is one. No matching line counts only after `state: running`: if the output has no `state: running` line, or has `COULD NOT READ THE LOG`, the check did not run (Docker is not answering, or the container is being recreated), so wait a minute and run it again. If it still does not print `state: running` after a few minutes, Broch is not running: restart it with `sudo systemctl restart broch` and check again. With `state: running` and no line after it, this is not your problem:
+
+```sh
+sudo docker inspect --format 'state: {{.State.Status}}' broch-broch-1; if log=$(sudo docker logs broch-broch-1 2>&1); then printf '%s\n' "$log" | grep 'client secret could not be decrypted' | tail -n 1 | cut -c1-300; else echo 'COULD NOT READ THE LOG'; fi
+```
+
+While the key is wrong, Broch keeps your saved settings as they are. It does not accept the token in the `<stack>-<id>/broch-setup-token` secret, and writes a different one-time token to a file in the Broch container instead. Don't use that token to set sign-in up again: it replaces the sign-in settings you saved, for good. Put the right key back instead:
+
+1. **Correct the stored key**, so a rebuilt instance gets it too. If the right key is only left as the secret's previous version (see **A changed key is recoverable only briefly** above), read it first: this update makes the current value the previous one. In the console, update the stack with **Use existing template**, enter the right key as `BrochMasterKey` and leave every other parameter at **Use existing value**. Use the console or a parameters file, so the key stays out of your shell history. Then run the command in the `MasterKeyBackupCommand` output: it must print the right key. The update does not change the running instance.
+2. **Correct the running instance**, once step 1 has finished, in one of two ways:
+   - Change it in place. In a Session Manager shell that does not record output (the editor shows the key on screen), open `/opt/broch/.env` (`sudo nano /opt/broch/.env`) and replace the key between the single quotes on the `BROCH_MASTER_KEY=` line with the right key. Keep the quotes, and no single quote, line break or trailing backslash may be in the key, which needs at least 32 characters. Then run `sudo systemctl restart broch`, which recreates the container, so Broch is down for a moment. Don't type the key on a command line: the shell keeps it in its history.
+   - Or rebuild the instance, as [Recovering an existing installation](#recovering-an-existing-installation) describes, with `BrochVersion` at the version you run: a newer one migrates the database for good. The new instance reads the corrected secret when it first boots.
+3. **Check.** Once the setup page loads after the restart or rebuild, run the log command again: it must print `state: running` and no line after it, and the setup page no longer asks for a token. Broch then uses the saved settings again. Re-enter anything you saved in the app while the key was wrong, and expect users to sign in again.
+
+If the line is still there, first compare the key in `/opt/broch/.env` and in the secret with the key you saved, and restart again: a mistyped key gives the same line. If they match and someone set sign-in up again while the key was wrong, the sign-in settings Broch now holds were saved under the wrong key, and the right key cannot read them either: use the command below, and set sign-in up once more under the right key.
+
+If the right key is lost for good, the saved sign-in settings cannot be read again. `--reset-setup --clear-identity` discards them so you can set sign-in up again ([Sign-in setup](#sign-in-setup)). It clears only the sign-in settings: a license and log-destination secrets saved under the old key stay unreadable, and the new sign-in settings are saved under the key you run now, so keep that key. `--reset-setup` alone is refused while Broch holds a complete saved sign-in setup, whether or not it can read it.
 
 ## Database modes
 
-- **`NewServer`** (default) — provisions the private RDS above. Broch connects as the RDS master to a `brochdb` database.
+- **`NewServer`** (default) — provisions the private RDS above. Broch connects to a `brochdb` database as `broch_app`, not as the RDS master: at first boot the instance uses the master `broch` to create `broch_app` and give it the database. `broch_app` owns `brochdb`, so it can migrate, read and write it, but it cannot administer other roles or databases. The master password is not written to the instance's `.env`. It stays in Secrets Manager, where the instance role can read it, because a replaced instance runs the same step, so this separates Broch's database connection from the master, not the instance from the master: code running on the instance, in a container included, can reach the instance role and read that secret.
 
   **If stack creation fails on `BrochDB` with "no Availability Zones with sufficient capacity"**, RDS has run out of that instance size in the Availability Zones your `DbSubnetIds` cover. It fails before the instance is created, and the stack rolls back on its own, so nothing is left running (unless you chose to preserve successfully provisioned resources, or deployed with `--disable-rollback`: then delete the stack to remove what it created). Delete the failed stack (it stays in `ROLLBACK_COMPLETE` and blocks its name), then deploy again with another `DbInstanceClass` (for example `db.t4g.small` or `db.t3.micro`), or with `DbSubnetIds` covering more Availability Zones. Waiting and retrying also works; AWS reports the shortage as temporary.
 - **`ExistingDatabase`** — set `DatabaseConnectionString` to a ready Npgsql string; the stack creates no database. Use `SSL Mode=VerifyFull` so the server is authenticated, not just encrypted. For RDS/Aurora, add `Root Certificate=/etc/broch/db-ca/rds-global-bundle.pem` — the Amazon RDS CA bundle this stack ships (see [Database TLS](#database-tls)); for a server with a publicly trusted certificate, `SSL Mode=VerifyFull` alone uses the system trust store.
-- **`ExistingServer`** — reuse a Postgres server you already run. Supply `DbServerHost`, `DbServerPort` (default 5432), `DbAdminUsername`, `DbAdminPassword`, and `DbServerSecurityGroupId`. The stack opens Postgres on that SG to this instance and, at boot, uses the admin creds **once** to carve a `brochdb` database + a least-privilege `broch` role (generated password in Secrets Manager, PG15+ `public`-schema owner grant) — idempotent, and it never touches the server's other databases. The admin password is fetched only for the carve and is not written to the instance's `.env`. **Prerequisites:** the instance must be able to reach the server (same VPC or peered/routable), and `DbAdminUsername` must be a role that can `CREATE ROLE`/`CREATE DATABASE` (e.g. the RDS master / `rds_superuser`). `DbSslMode` (default `VerifyFull`) sets the TLS check for both the admin carve and broch's connection — `VerifyFull` needs an RDS/Aurora server and `DbServerHost` set to its endpoint name exactly as AWS shows it; `VerifyFullSystemCa` covers a publicly trusted certificate (including RDS Proxy); see [Database TLS](#database-tls) for when `Require` is the right escape hatch.
-- **`Local`** — runs Postgres **on this instance** (the bundled `with-postgres` compose) on a dedicated, encrypted **EBS gp3 data volume** — zero DB prerequisites, deploy → sign in. The volume is mounted at `/var/lib/docker/volumes` before Docker installs, so Postgres's data lives on it. Set **`DataVolumeAz`** to the AZ of `InstanceSubnetId` (**required** — an EBS volume attaches only within its own AZ, and CloudFormation can't derive a subnet's AZ); optionally set `DataVolumeSize` (GiB, default 20) and `LocalDbAdminPassword` (leave empty for a generated password — a supplied one must be letters/digits/`._~-` only, since it is spliced into the DB connection string). **No automated backups / PITR — you own the backups via EBS snapshots** (use `NewServer` for managed backups). The data volume is a separate resource with a `Snapshot` deletion policy, so it survives an instance **stop/start** and a stack **delete** (as a snapshot). To move to a fresh instance, do an explicit **delete + redeploy** — an in-place update that *replaces* the instance is **not** supported (the new instance can't attach the volume the old one still holds). To bring the data to the new stack, set `DataVolumeSnapshotId` to the final snapshot (see [Teardown](#teardown)), supply the **same** `LocalDbAdminPassword` the data was first initialised with, and the old stack's master key as `BrochMasterKey` (see [The master key](#the-master-key)). Postgres keeps the password from first data-dir init, so a redeploy that *generates* a fresh one cannot open the old data — if you never set `LocalDbAdminPassword` (generated password), **save the current value before deleting** (its secret also stays after the delete, see [Teardown](#teardown), but the instance holding the authoritative copy does not): `POSTGRES_PASSWORD` in `/opt/broch/.env` on the instance (via SSM) is always authoritative — it is the password the data directory was initialised with. In Secrets Manager, use the entry that **initialised your data directory** (search by the `broch-local-db-password` suffix): for a stack first deployed on this template version that is the current `<stack>-<id>/broch-local-db-password` entry, but for a deployment **upgraded from an older template version** it is the **retained pre-upgrade entry** (`<stack>/broch-local-db-password`, kept alive through the upgrade precisely for this) — the post-upgrade entry holds a freshly generated value your database has never used. Pass the recovered value explicitly on the redeploy.
+- **`ExistingServer`** — reuse a Postgres server you already run. Supply `DbServerHost`, `DbServerPort` (default 5432), `DbAdminUsername`, `DbAdminPassword`, and `DbServerSecurityGroupId`. The stack opens exactly `DbServerPort` on that SG to this instance and, at boot, uses the admin creds **once** to carve a `brochdb` database + a least-privilege `broch` role (generated password in Secrets Manager, PG15+ `public`-schema owner grant); it never touches the server's other databases. The admin password is fetched only for the carve and is not written to the instance's `.env`. Right after the carve, the instance **deletes the admin password's secret** (`<stack>-<id>/broch-db-admin-password`, with no recovery window): every container on the instance can reach the instance role, so the secret would otherwise stay readable from Broch or Caddy. The carve therefore runs only at the first boot, and the server, its `broch` role and `brochdb` must outlive it: a rebuilt instance (see [Recovering](#recovering-an-existing-installation)) does not carve, only checks that `broch` can sign in to `brochdb`, and stops its boot if it cannot. Moving to another server is a new stack, not a rebuild. If the role's password was changed, set it back, as the server's administrator, to the value of the `<stack>-<id>/broch-role-password` secret, then rebuild again. If the role or `brochdb` is gone (a restore from before the first boot, say), rebuild again, and re-create the admin password's secret under its old name only once step 2 of that rebuild has stopped the old instance, just before step 3 (`aws secretsmanager create-secret --name <stack>-<id>/broch-db-admin-password --secret-string file://<file holding the password>`, then delete that file): a running instance's containers could read it. The new instance's boot carves and deletes the secret again. If that rebuild's update fails, or its boot stops before the delete, delete the secret again (`aws secretsmanager delete-secret --secret-id <stack>-<id>/broch-db-admin-password --force-delete-without-recovery`) before you start the old instance. CloudFormation still lists the deleted secret, so a stack update that changes `DbAdminPassword` or the stack's tags is expected to fail on it and roll back (not verified): keep both as they are (`DbAdminPassword` is not used after the first boot). With `aws cloudformation deploy`, pass the stack's tags again, since leaving them out may count as a tag change. If such an update stops in `UPDATE_ROLLBACK_FAILED`, `aws cloudformation continue-update-rollback --stack-name <stack> --resources-to-skip DbAdminPasswordSecret` is the usual way out (not verified either). Deleting the stack works: the CI lane for this mode deletes its stack that way. **Limits in this release:** if the first boot's delete of that secret goes through but its answer is lost, the retry can be refused (the role's delete permission may not match the name of a secret that is already gone; not verified) and stop the boot, with the message "the carve is done, but the instance could not delete the secret". The stack create then rolls back and leaves a `ROLLBACK_COMPLETE` stack: delete that stack and create it again (the database setup is repeatable). Re-creating the admin password's secret by name soon after it was deleted can be refused while Amazon finishes the deletion: wait a few minutes and try again. **Prerequisites:** the instance must be able to reach the server (same VPC or peered/routable); `DbAdminUsername` must be a role that can `CREATE ROLE`/`CREATE DATABASE` (e.g. the RDS master / `rds_superuser`); and no service control policy or permissions boundary may deny the instance role `secretsmanager:DeleteSecret` on that one secret (the first boot stops without the delete). `DbSslMode` (default `VerifyFull`) sets the TLS check for both the admin carve and broch's connection — `VerifyFull` needs an RDS/Aurora server and `DbServerHost` set to its endpoint name exactly as AWS shows it; `VerifyFullSystemCa` covers a publicly trusted certificate (including RDS Proxy); see [Database TLS](#database-tls) for when `Require` is the right escape hatch.
+- **`Local`** — runs Postgres **on this instance** (the bundled `with-postgres` compose) on a dedicated, encrypted **EBS gp3 data volume** — zero DB prerequisites, deploy → sign-in setup. The volume is mounted at `/var/lib/docker/volumes` before Docker installs, so Postgres's data lives on it. Optionally set `DataVolumeSize` (GiB, default 20) and `LocalDbAdminPassword` (leave empty for a generated password — a supplied one must be letters/digits/`._~-` only, since it is spliced into the DB connection string). **No automated backups / PITR — you own the backups via EBS snapshots** (use `NewServer` for managed backups). The data volume is a separate resource with a `Snapshot` deletion policy, so it survives an instance **stop/start**, an instance **replacement** (see [Recovering](#recovering-an-existing-installation)) and a stack **delete** (as a snapshot). To bring the data to a new stack, set `DataVolumeSnapshotId` to the final snapshot (see [Teardown](#teardown)), supply the **same** `LocalDbAdminPassword` the data was first initialised with, and the old stack's master key as `BrochMasterKey` (see [The master key](#the-master-key)). Postgres keeps the password from first data-dir init, so a redeploy that *generates* a fresh one cannot open the old data — if you never set `LocalDbAdminPassword` (generated password), **save the current value before deleting** (its secret also stays after the delete, see [Teardown](#teardown), but the instance holding the authoritative copy does not): `POSTGRES_PASSWORD` in `/opt/broch/.env` on the instance (via SSM) is always authoritative — it is the password the data directory was initialised with. In Secrets Manager it is the stack's `<stack>-<id>/broch-local-db-password` entry (search by the `broch-local-db-password` suffix). Pass the recovered value explicitly on the redeploy.
+
+**Every mode** needs **`DataVolumeAz`**, the AZ of `InstanceSubnetId`: the stack's data volume attaches only within its own AZ, and a template resource can't read a subnet's AZ. A value that doesn't match the subnet is refused before anything is built.
 
 ### Database TLS
 
@@ -175,11 +189,11 @@ configures the database. If the address is attached elsewhere or never arrives, 
 the stack rolls back instead of connecting from an unapproved source address.
 
 - **`BrochVersion` applies in place** — see [Upgrading Broch](#upgrading-broch).
-- **A bring-your-own certificate renews in place** — see [TLS](#tls). The instance checks its certificate secrets every hour.
-- **Everything else the instance reads is set at its first boot.** `.env` values (the IdP settings, `BrochImage`, the Elastic IP, DNS and TLS settings, `DbServer*`), the compose file, Caddyfile and TLS fragments are written once, when the instance first boots. A stack update that changes them doesn't reach the running instance: a UserData change stops and starts it but doesn't rewrite anything. A newer template release is the same, and so is switching a bring-your-own certificate between the inline parameters and the secret ARNs. To apply such changes, rebuild the instance (see [Recovering](#recovering-an-existing-installation)).
+- **Everything else the instance reads is set at its first boot.** `.env` values (the setup token, `BrochImage`, the Elastic IP, DNS and TLS settings, `DbServer*`), the compose file, Caddyfile and TLS fragments are written once, when the instance first boots. A stack update that changes them doesn't reach the running instance: a UserData change stops and starts it but doesn't rewrite anything. A newer template release is the same. To apply such changes, rebuild the instance (see [Recovering](#recovering-an-existing-installation)). `ExistingServer` is the exception for its server: a rebuild does not carve again, so it can change `DbServerHost` only to another name for the same server (see [Database modes](#database-modes)).
 - **Keep `BrochMasterKey` at its existing value** — see [The master key](#the-master-key).
-- **The instance is kept.** `UbuntuAmi` is pinned to one Canonical release, so an update replaces the instance only when you change `UbuntuAmi` or `InstanceSubnetId`, or a template release changes the instance's root disk. Keep `UbuntuAmi`'s previous value when you update to a newer template: `aws cloudformation deploy` reuses previous values by default, and the console's "Use existing value" does the same.
-- **`ElasticIpAllocationId` / `ElasticIpAddress` and `DataVolumeSnapshotId` are create-only.** Changing the EIP leaves the old address in `.env` (and in caddy-dynamicdns's records). Changing the snapshot detaches the live data volume.
+- **`ExistingServer`: keep `DbAdminPassword` and the stack's tags.** The first boot deletes the admin password's secret, so an update that changes either is expected to fail and roll back (see [Database modes](#database-modes)).
+- **The instance is kept.** `UbuntuAmi` is pinned to one Canonical release, so an update replaces the instance only when you change `UbuntuAmi` or `InstanceSubnetId`, or a template release changes the instance's root disk. Each of those needs step 2 of the rebuild first, which stops the instance and frees the data volume and the Elastic IP (see [Recovering](#recovering-an-existing-installation)), or the update fails and rolls back, which can take about 15 minutes, and after an earlier recovery can stop in `UPDATE_ROLLBACK_FAILED`. Keep `UbuntuAmi`'s previous value when you update to a newer template: `aws cloudformation deploy` reuses previous values by default, and the console's "Use existing value" does the same. If that path ever stops resolving, CloudFormation refuses every update until `UbuntuAmi` moves to another release, which is a rebuild.
+- **`ElasticIpAllocationId` / `ElasticIpAddress`, `DataVolumeSnapshotId` and `DataVolumeAz` are create-only.** Changing the EIP leaves the old address in `.env` (and in caddy-dynamicdns's records). On a stack created from this template, a stack update that changes `DataVolumeSnapshotId` or `DataVolumeAz` fails before the data volume is touched, and the stack rolls back: either change would replace the live data volume with a new one, keeping the old one only as a snapshot. To move to another AZ, restore from a snapshot on a new stack (see [Teardown](#teardown)). `DataVolumeAz` is also refused unless it is the subnet's AZ.
 
 ### Upgrading Broch
 
@@ -189,8 +203,10 @@ Upgrade by **updating the stack's `BrochVersion` parameter** to the new release 
 2. **Update the parameter.** In the console: **Update** → *Use existing template* → change only `BrochVersion`. From the CLI, deploy the **same** built template you deployed before (a newer build is also a template update):
 
    ```sh
-   # <provider> = the variant you deployed (auth0, azuread, okta, or oidc); <new-version> = e.g. X.Y.Z
-   aws cloudformation deploy --template-file dist/template-<provider>-shared-shared.yaml --stack-name broch \
+   # Set this to the retained, original built template that created this stack:
+   # dist/template.yaml (or its published copy, dist/template-setup-shared-shared.yaml).
+   ORIGINAL_TEMPLATE="/path/to/the-original-built-template.yaml"
+   aws cloudformation deploy --template-file "$ORIGINAL_TEMPLATE" --stack-name broch \
      --s3-bucket "$STAGING_BUCKET" --capabilities CAPABILITY_IAM \
      --parameter-overrides BrochVersion=<new-version>
    ```
@@ -200,89 +216,55 @@ Upgrade by **updating the stack's `BrochVersion` parameter** to the new release 
 The update changes only the instance's metadata: no stop/start, no replacement. Within a minute `cfn-hup` on the instance picks it up. It waits until the whole stack update has completed. It then pulls the new image **before** touching the running container, and recreates only broch (Caddy keeps serving).
 
 - **A tag it can't pull** (a typo, a registry problem) leaves the old version running, and it retries every minute. Fix `BrochVersion` with another update.
-- **A downgrade between release numbers** (say `1.32.0` → `1.31.0`) is refused: the box stays on the newer version and writes the reason to `/opt/broch/version-mismatch`. Set `BrochVersion` back to the running version. (`latest` has no release number, so a move off `latest` can't be checked.)
+- **A downgrade between release numbers** (say `2.2.0` → `2.1.0`) is refused: the box stays on the newer version and writes the reason to `/opt/broch/version-mismatch`. Set `BrochVersion` back to the running version. (`latest` has no release number, so a move off `latest` can't be checked.)
 - **If the new version hasn't appeared after five minutes**, read `sudo journalctl -t broch-version` over SSM.
+
+Caddy runs the release line of the template the instance was built from (`broch-caddy:X.Y` in `/opt/broch/docker-compose.yml`). The update moves Broch only; an instance built from a newer release's template takes that release's line. A line gets weekly security rebuilds while it is the newest released line, and stops once a newer one is released.
 
 Don't upgrade by editing `.env` by hand. `broch.service` resets `BROCH_VERSION` to the stack's value every time it starts. If the hand-edited version is **newer** than the stack's, broch refuses to start rather than run an older release on a database already migrated for the newer one. Update the stack's `BrochVersion` to match.
 
-Stacks created from an earlier template version don't run `cfn-hup`. Rebuild their instance once (see [Recovering](#recovering-an-existing-installation); for `Local` that means delete and re-create).
+## What the containers can read
+
+Broch and Caddy run in containers on the instance, and every container can reach the instance role, whichever DNS provider you use (the instance's metadata service answers containers too, and Caddy's Route 53 certificate step needs it). The role can read every `<stack>-<id>/broch-*` secret of the stack, so code running in a container can read them too: among them the master key, the setup token, the database passwords (and, with `ExistingDatabase`, the connection string), the Cloudflare token if you use one, and the container registry token if you supplied one. This is a known limit of this template. The one secret the template removes from the role's reach is `ExistingServer`'s admin password, which the first boot deletes (see [Database modes](#database-modes)); for that one secret the role can also delete it.
+
+For a private Broch image, give the stack a short-lived, read-only registry token (`RegistryPassword`), and revoke it at the registry once the deploy has finished. The secret stays readable from the containers for as long as the stack exists, so a token that is still valid stays exposed. A rebuilt instance and an upgrade need a valid token again, since a rebuild logs in at its first boot and an upgrade pulls the new image with that login: before a rebuild, give the stack a fresh token (update `RegistryPassword`), and before an upgrade run `sudo docker login <RegistryServer> -u <RegistryUsername>` on the instance, which asks for the token without leaving it in your shell history. Revoke the token again afterwards.
 
 ## TLS
 
-Two modes, set by `CertMode`:
+Certificates are managed: Caddy issues and renews the wildcard for your Broch host by ACME DNS-01, and with [Developer Access](#developer-access-optional) the `*.<Access domain>` certificate too, with the same DNS credential. Pick a `DnsProvider`:
 
-- **`Auto`** (default) — Caddy auto-issues and renews the wildcard via ACME DNS-01. Pick a `DnsProvider`:
-  - **`Route53`** (default) — needs **no secret**; Caddy's `route53` module authenticates with the instance role (the `.env` sets no AWS keys, so it falls through to instance-metadata credentials).
-  - **`Cloudflare`** — set `CloudflareApiToken` (Zone:Read + DNS:Edit).
-  - **`GoogleCloudDns`** (experimental) — set `GcpProject` + `GcpCredentialsJson` (base64 SA JSON, `roles/dns.admin`). Less exercised than the other providers; validate the certificate path in a non-production account before relying on it.
-  - **`DigitalOcean`** — set `DoAuthToken` (DNS write scope).
+- **`Route53`** (default) — needs **no secret**; Caddy's `route53` module authenticates with the instance role (the `.env` sets no AWS keys, so it falls through to instance-metadata credentials).
+- **`Cloudflare`** — set `CloudflareApiToken` (Zone:Read + DNS:Edit).
 
-  With the non-Route53 providers the stack creates no native Route 53 records, but `DnsAutoRecords=Auto` (the default) still creates the apex + wildcard A records for you via `caddy-dynamicdns` (see [DNS records](#dns-records--automatic-by-default) below); set `DnsAutoRecords=Manual` to point them at the `PublicIp` output yourself (DNS-only / grey-cloud on Cloudflare). Issuance itself doesn't wait on them: DNS-01 is TXT-based, so the cert is typically ready before you cut DNS over.
-- **`Byo`** — supply your own wildcard certificate and private key. No ACME and no DNS credential (with the default `DnsProvider=Route53`, `HostedZoneId` is still required); **renewal is your responsibility**. The certificate must cover both your Broch hostname and its wildcard. Supply each of the two, the full chain and the key, one of two ways:
+With Cloudflare the stack creates no native Route 53 records, but `DnsAutoRecords=Auto` (the default) still creates the apex + wildcard A records for you via `caddy-dynamicdns` (see [DNS records](#dns-records--automatic-by-default) below); set `DnsAutoRecords=Manual` to point them at the `PublicIp` output yourself (DNS-only / grey-cloud on Cloudflare). Issuance itself doesn't wait on them: DNS-01 is TXT-based, so the cert is typically ready before you cut DNS over.
 
-  - **In a Secrets Manager secret you create** (any certificate fits: a secret holds up to 64 KB): set `TlsCertificateSecretArn` and `TlsCertificateKeySecretArn` to the secrets' full ARNs. Store the PEM text as it is (base64 PEM also works). Create the secrets in the stack's account, in any region, with the default encryption key, then use the `ARN` each command prints (the full ARN ends in a 6-character suffix after the name, which the stack needs):
+To use a certificate of your own (your own CA, or a certificate you renew yourself), deploy [Docker Compose `with-postgres-byo-cert`](../../docker-compose/with-postgres-byo-cert/) instead; this template has no bring-your-own-certificate mode.
 
-    ```sh
-    aws secretsmanager create-secret --name broch/tls-fullchain --secret-string file://fullchain.pem --query ARN --output text
-    aws secretsmanager create-secret --name broch/tls-privkey --secret-string file://privkey.pem --query ARN --output text
-    ```
-
-    The instance role may read exactly these two secrets. With the default `aws/secretsmanager` encryption key, nothing more is needed. If the secrets are encrypted with a **customer-managed KMS key** (`--kms-key-id` on `create-secret`), also set `TlsSecretsKmsKeyArn` to that key's full ARN (not an alias): the stack then lets the instance role decrypt with exactly that key, and only through Secrets Manager. That is all you need when the key policy lets IAM policies grant access (its `arn:aws:iam::<account>:root` statement allowing `kms:*`, as in the default key policy).
-
-    If the key policy doesn't, add this statement to it **before the first deploy**. The role doesn't exist yet and its name is generated, so the statement names the account and narrows it to principals tagged `broch-stack=<stack>` (the stack tags its instance role so, whatever the stack name's length) and to calls through Secrets Manager. Keep `TlsSecretsKmsKeyArn` set too: with the account as principal, the role also needs the IAM permission the stack gives it. Replace `<account>`, `<stack>` (the stack name exactly) and `<key-region>`:
-
-    ```json
-    {
-      "Sid": "BrochInstanceRoleDecryptViaSecretsManager",
-      "Effect": "Allow",
-      "Principal": { "AWS": "arn:aws:iam::<account>:root" },
-      "Action": "kms:Decrypt",
-      "Resource": "*",
-      "Condition": {
-        "StringEquals": {
-          "aws:PrincipalTag/broch-stack": "<stack>",
-          "kms:ViaService": "secretsmanager.<key-region>.amazonaws.com"
-        }
-      }
-    }
-    ```
-
-    In AWS GovCloud (US) the account principal is `arn:aws-us-gov:iam::<account>:root`; in the China regions it is `arn:aws-cn:iam::<account>:root` and the service name is `secretsmanager.<key-region>.amazonaws.com.cn`. Anyone who can tag an IAM role and grant it `kms:Decrypt` in this account could also match the statement; both are administrator permissions. The stack's `InstanceRoleArn` output gives the exact role, for adjusting the key policy of a stack that is already running (for example when you switch its secrets to a customer-managed key).
-  - **Inline as stack parameters**: set `TlsCertificate` and `TlsCertificateKey` to the base64 PEM (`base64 -w0 fullchain.pem`). CloudFormation limits a parameter value to 4,096 bytes, so this works only for a pair that fits: an ECDSA certificate's chain and key usually do, while an RSA chain (Let's Encrypt's included) usually doesn't, and neither does an RSA 4096-bit key. Check each with `base64 -w0 fullchain.pem | wc -c` and `base64 -w0 privkey.pem | wc -c`; if either is over 4096, use the secret instead. An oversized value fails the deploy before anything is created, with an error like `Template format error: Parameter 'TlsCertificate' default value '****' length is greater than 4096.` (naming `TlsCertificateKey` for the key; CloudFormation says "default value" even for a value you supplied). The stack stores the pair in its own secrets.
-
-  You can mix the two (say an inline key with a chain in a secret), but not set both forms for the same half. At first boot the instance installs the pair into `/opt/broch/certs/` and refuses a key that doesn't match the chain's first certificate, which fails the deploy at once.
-
-  **To renew**, replace the value; the stack doesn't change and nothing is rebuilt. Within about an hour the instance installs the new pair and reloads Caddy (`broch-tls-refresh.timer`), only once the chain and key match, so you can update them one after the other.
-
-  - Secrets you created: put the new value into the **same** secrets (a new secret has a new ARN, which the running instance doesn't know):
-
-    ```sh
-    aws secretsmanager put-secret-value --secret-id <TlsCertificateSecretArn> --secret-string file://fullchain.pem
-    aws secretsmanager put-secret-value --secret-id <TlsCertificateKeySecretArn> --secret-string file://privkey.pem
-    ```
-
-  - Inline parameters: update the stack's `TlsCertificate` and `TlsCertificateKey`, keeping every other parameter's previous value and the template you deployed.
-
-  To install it at once instead of waiting, run `sudo systemctl start broch-tls-refresh.service` over SSM; `sudo journalctl -t broch-tls` shows what it did, including when a chain and key don't match.
-
-  Instances created by an earlier template version have no `broch-tls-refresh.timer` and read the pair at first boot only. Renew them by updating `TlsCertificate` and `TlsCertificateKey`, then, over SSM, fetching the pair again and reloading Caddy (without `--force`, Caddy sees an unchanged config and keeps the old certificate). `<stack>-<id>` is the secret-name prefix, as in the `MasterKeySecretArn` output:
-
-  ```sh
-  aws --region <region> secretsmanager get-secret-value --secret-id '<stack>-<id>/broch-tls-cert' --query SecretString --output text | base64 -d | sudo tee /opt/broch/certs/fullchain.pem > /dev/null
-  aws --region <region> secretsmanager get-secret-value --secret-id '<stack>-<id>/broch-tls-key' --query SecretString --output text | base64 -d | sudo tee /opt/broch/certs/privkey.pem > /dev/null
-  sudo docker compose -f /opt/broch/docker-compose.yml exec caddy caddy reload --config /etc/caddy/Caddyfile --force
-  ```
-
-  Rebuilding such an instance (see [Recovering](#recovering-an-existing-installation)) gives it the timer.
-
-Every credential above is stashed in Secrets Manager (or read from your own secret) and fetched at first boot via the instance role — none ride in UserData. Mis-set combinations (a missing `AuthClientId`/`AuthClientSecret` or provider-specific identity field, Cloudflare/DigitalOcean without a token, GoogleCloudDns without creds, Byo without a chain and key or with both forms of one, NewServer without subnets, a `Local` snapshot restore without `BrochMasterKey`) **fail fast** at stack create via template `Rules`, before any resource is built.
+Every credential above is stashed in Secrets Manager and fetched at first boot via the instance role — none ride in UserData. Mis-set combinations (Cloudflare without a token, Route53 without a hosted zone ID (unless `DnsSubzone=Create`), a `DnsSubzone=Create` with another provider, a hosted zone ID, a `DnsZoneName` or Developer Access, NewServer without subnets, a `Local` snapshot restore without `BrochMasterKey`, a `DataVolumeAz` that isn't `InstanceSubnetId`'s) **fail fast** at stack create via template `Rules`, before any resource is built.
 
 ### DNS records — automatic by default
 
 - **`Route53`** — with `DnsAutoRecords=Auto` (the default) the stack **creates the apex + wildcard A records natively** (`AWS::Route53::RecordSet` → Elastic IP). Nothing to do.
-- **`Cloudflare` / `GoogleCloudDns` / `DigitalOcean`** — with `DnsAutoRecords=Auto` (the default) the appliance **creates and maintains** the apex + wildcard A records for you, pointing them at the Elastic IP via the same `DnsProvider` credential — deploy, then sign in. It manages `<ShareSubdomain>` + `*.<ShareSubdomain>` (or the apex `@` + `*` when `ShareSubdomain` is empty) inside `DnsZone` — the labels come straight from the zone + subdomain you supplied, no derivation (unless the host is on a delegated subdomain — see below). On Cloudflare the records are **DNS-only / grey-cloud**. They live in **your** zone, so they **outlive teardown** — remove them by hand.
-- **Delegated subdomain** — if the host lives on a subdomain that is **its own DNS zone** (e.g. `DnsZone=example.com` for the URLs, but `share.example.com` is delegated as a separate zone at your token provider), set **`DnsZoneName`** to that zone. Auto-DNS then writes the A records into it and derives the record labels relative to it — the same zone the ACME/cert path resolves, so a valid cert can't coexist with an A-record write that 404s. A `DnsZoneName` that is neither the host nor a parent of it is **rejected** — auto-DNS is skipped and logged to the instance boot output, and DNS stays Manual, rather than writing a broken record. Leave it **empty** (the default) for the common case where `DnsZone` is itself the zone. Route 53's native records ignore it (they resolve the zone from `HostedZoneId`).
-- Set **`DnsAutoRecords=Manual`** when a load balancer, reverse proxy, or corporate NAT/egress sits **in front of** the instance (its IP, not the instance's, is what clients resolve), or you manage DNS yourself — then point the apex + wildcard at the `PublicIp` output. Honored for **every** provider, **including Route53** (the native RecordSets are skipped, so you own the records). Only `CertMode=Byo` forces Manual regardless (no DNS credential).
+- **`Cloudflare`** — with `DnsAutoRecords=Auto` (the default) the appliance **creates and maintains** the apex + wildcard A records for you, pointing them at the Elastic IP via the same `DnsProvider` credential — deploy, then set up sign-in (`SetupUrl`). It manages `<ShareSubdomain>` + `*.<ShareSubdomain>` inside `DnsZone` — the labels come straight from the zone + subdomain you supplied, no derivation (unless the host is on a delegated subdomain — see below). The records are **DNS-only / grey-cloud**. They live in **your** zone, so they **outlive teardown** — remove them by hand.
+- **Delegated subdomain** — if the host lives on a subdomain that is **its own DNS zone** (e.g. `DnsZone=example.com` for the URLs, but `share.example.com` is delegated as a separate zone at Cloudflare), set **`DnsZoneName`** to that zone. Auto-DNS then writes the A records into it and derives the record labels relative to it — the same zone the ACME/cert path resolves, so a valid cert can't coexist with an A-record write that 404s. A `DnsZoneName` that is neither the host nor a parent of it is **rejected** — auto-DNS is skipped and logged to the instance boot output, and DNS stays Manual, rather than writing a broken record. Leave it **empty** (the default) for the common case where `DnsZone` is itself the zone. Route 53's native records ignore it (they resolve the zone from `HostedZoneId`, or use the zone `DnsSubzone=Create` makes).
+- Set **`DnsAutoRecords=Manual`** when a load balancer, reverse proxy, or corporate NAT/egress sits **in front of** the instance (its IP, not the instance's, is what clients resolve), or you manage DNS yourself — then point the apex + wildcard at the `PublicIp` output. Honored for both providers, **including Route53** (the native RecordSets are skipped, so you own the records).
+
+### A Route 53 zone for Broch only — `DnsSubzone=Create`
+
+When your domain's DNS is somewhere Broch should not have a token for (another provider, another AWS account, or a zone you don't want an instance role to write to), let the stack create a zone for the Broch host alone and delegate it to Route 53:
+
+1. Deploy with `DnsSubzone=Create`, `DnsProvider=Route53`, a `ShareSubdomain` (for example `broch`), `HostedZoneId` blank and `AccessSubdomain` blank. The stack creates a public Route 53 hosted zone named `<ShareSubdomain>.<DnsZone>` (`broch.example.com`), puts the apex and wildcard A records in it (with `DnsAutoRecords=Auto`, the default), and scopes the instance role's DNS-01 permission to that zone only.
+2. Read the `SubzoneNameServers` output (four name servers) or `SubzoneDelegationHint`, which spells out the records.
+3. At the DNS provider for `example.com`, add an **NS** record for `broch.example.com` with each of the four values. Nothing else changes in your zone, and Broch never gets a credential for it.
+
+The stack reaches `CREATE_COMPLETE` when Broch is healthy, before the delegation exists, and `https://broch.example.com` does not load until the delegation resolves. Caddy keeps retrying the certificate, waiting longer after each failure, so **restart Caddy once the NS records resolve** rather than waiting for its next try: `sudo docker compose -f /opt/broch/docker-compose.yml restart caddy` over SSM. Check with the resolvers Caddy uses, `dig @1.1.1.1 NS broch.example.com` (and `@8.8.8.8`), which should show the four values. If issuance still fails, those resolvers may hold the parent zone's earlier "no such name" answer: wait up to its negative-cache time (often up to an hour) and restart Caddy again.
+
+- **Remove the NS records before the zone goes.** Deleting the stack deletes the zone, and so does an update that changes `ShareSubdomain` or `DnsZone` (the zone is replaced and gets new name servers). NS records at your parent zone that point at a deleted Route 53 zone are a **dangling delegation**: someone else can create a zone of that name on the same name servers and serve `broch.example.com`, certificate included. So remove them first, and add the new ones straight after a replacement.
+- **With `DnsAutoRecords=Manual`**, create your A records in the created zone (the `DnsHint` output says so), not at the parent: the delegation hides any record for the host there. Delete them before deleting the stack: Route 53 refuses to delete a zone that still has records (`HostedZoneNotEmpty`), and the stack ends in `DELETE_FAILED`. An update that replaces the zone (a new `ShareSubdomain` or `DnsZone`) hits the same refusal when it cleans up the old one, which is then left outside the stack, still billed: delete it by hand. The same happens if an `_acme-challenge` TXT record is left from a challenge cut off mid-way; delete it in the Route 53 console and delete the stack again.
+- **One hosted zone named `<ShareSubdomain>.<DnsZone>` per AWS account, public or private.** Caddy finds the zone by name, and the instance role may write only to the stack's own. If the account holds another zone of that name (one left by an earlier stack, one you made, or a private zone), the certificate may never be issued: delete the other zone.
+- **Choose it on the first deploy.** Switching a running stack from `Existing` to `Create` moves the A records into the new zone at once, so Broch does not resolve until you add the NS records the update outputs. Switching back deletes the zone while your NS records still point at it: remove them first (and, with `DnsAutoRecords=Manual`, your A records in the zone), then update. Plan a maintenance window for either.
+- **Developer Access is refused** with `DnsSubzone=Create`: the Access domain (`<AccessSubdomain>.<DnsZone>`) sits beside the Broch host, outside the created zone, so the one DNS credential could not issue its certificate. Use `DnsSubzone=Existing` with a zone that holds both names.
+- `DnsSubzone=Existing` (the default) is the behaviour without this option: no zone is created and `HostedZoneId` names yours.
 
 After deploy, watch issuance over SSM:
 
@@ -291,18 +273,61 @@ aws ssm start-session --target <instance-id>
 sudo docker compose -f /opt/broch/docker-compose.yml logs -f caddy
 ```
 
-Then sign in at `https://<ShareSubdomain>.<DnsZone>`.
+Then set up sign-in: open the `SetupUrl` output ([Sign-in setup](#sign-in-setup)).
 
 ## Recovering an existing installation
 
-Recovering a broken box means **rebuilding the instance of your existing stack — not a fresh deploy**. The state that matters is the database; the instance is stateless and rebuildable. The one hazard is the **version**: Broch runs EF migrations on boot, so coming back at a *newer* `BrochVersion` than the database silently migrates it **irreversibly** — recovery must return at the version you were running, and upgrades stay a separate, deliberate step.
+Recovering a broken box means **rebuilding the instance of your existing stack — not a fresh deploy**. The state that matters is the database and the data volume, which hold everything the instance needs; the instance itself is rebuildable. The one hazard is the **version**: Broch runs EF migrations on boot, so coming back at a *newer* `BrochVersion` than the database silently migrates it **irreversibly** — recovery must return at the version you were running, and upgrades stay a separate, deliberate step.
 
 **First, check the version.** If the box is alive, compare Admin → System (or `/opt/broch/stack-version` over SSM, and `/opt/broch/version-mismatch` if it exists) with the stack's `BrochVersion`. They differ only after a refused downgrade. Use the **higher** one: the database has been migrated for it.
 
-**Rebuild the instance with a stack update that replaces it**: set `UbuntuAmi` to a newer Canonical release path (for example this template's default), keep `BrochVersion` at the version you just checked, and leave every other parameter at **Use previous value**. The new instance runs first boot from scratch, at the version the stack records. (An update that doesn't change `UbuntuAmi` keeps the broken instance; see [Updating the stack](#updating-the-stack).) Two exceptions:
+**Rebuild the instance with a stack update that replaces it.** First free the data volume, since the new instance cannot attach it while the old one holds it, and the Elastic IP, since CloudFormation can refuse an address left on an association it did not make, as it has after a recovery:
 
-- **`DatabaseMode=Local`**: an update that replaces the instance is **not** supported, since the new instance can't attach the data volume the old one still holds. Delete the stack and create a new one with `DataVolumeSnapshotId` set to the final snapshot (see [Teardown](#teardown)), pinning `BrochVersion` to the value you find below and entering the saved master key as `BrochMasterKey`.
-- **A bring-your-own Elastic IP with a database outside the VPC**: instance replacement is unsupported because the old instance may still hold the address while the new instance waits for it before database setup. Delete the stack and create it again with the same `ElasticIpAllocationId` and the saved master key as `BrochMasterKey`: CloudFormation attaches the address and the new instance waits for it before database setup.
+1. Choose another Canonical release for `UbuntuAmi`, as a dated path. Never use `.../stable/current/...`: CloudFormation resolves it again at every stack update, so once Canonical publishes a new image any later update replaces the instance while the old one holds the volume, and fails. List recent releases for your architecture (`arm64` here, `amd64` on x86). The last part of each name is its date:
+
+   ```sh
+   aws ec2 describe-images \
+     --filters 'Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-*' \
+     --query 'sort_by(Images,&CreationDate)[-5:].Name' --output text \
+     --owners 099720109477  # Canonical public account (public-surface-allow)
+   ```
+
+   The path is `/aws/service/canonical/ubuntu/server/24.04/stable/<date>/arm64/hvm/ebs-gp3/ami-id`. Check it before you stop anything, because an update CloudFormation refuses leaves the site down until you undo step 2. The command must print an image ID other than the one the stack's **Parameters** tab shows under Resolved value:
+
+   ```sh
+   aws ssm get-parameter --name <path> --query Parameter.Value --output text
+   ```
+
+2. Stop the old instance, detach the data volume (find it by its `<stack>-data` Name tag) and take the Elastic IP off the instance. `<public-ip>` is the stack's `PublicIp` output. Broch is down from here until the new instance is up. If the box is hung and doesn't stop, add `--force` to `stop-instances`:
+
+   ```sh
+   aws ec2 stop-instances --instance-ids <instance-id>
+   aws ec2 wait instance-stopped --instance-ids <instance-id>
+   aws ec2 detach-volume --volume-id <volume-id>
+   aws ec2 wait volume-available --volume-ids <volume-id>
+   assoc=$(aws ec2 describe-addresses --public-ips <public-ip> --query 'Addresses[0].AssociationId' --output text)
+   [ "$assoc" = None ] || aws ec2 disassociate-address --association-id "$assoc"
+   ```
+
+   The last two commands must finish without an error before step 3. An address that is already free is not an error: `assoc` is `None`, and nothing runs.
+
+3. Update the stack: set `UbuntuAmi` to that path, keep `BrochVersion` at the version you just checked, and leave every other parameter at **Use previous value**. (An update that doesn't change `UbuntuAmi` keeps the broken instance; see [Updating the stack](#updating-the-stack).)
+
+The new instance attaches the same volume and runs first boot from scratch, at the version the stack records. It keeps Caddy's certificates and ACME account, so it serves the certificates it has, until they expire, even while issuance is unavailable, and in `Local` mode it keeps the database.
+
+**If the update fails,** CloudFormation rolls back and keeps the old instance, stopped. Wait for the stack to reach `UPDATE_ROLLBACK_COMPLETE`, since the failed instance holds the volume until then, and for a refused update, which has no rollback, go straight on. On an `ExistingServer` stack where you re-created the admin password's secret for this rebuild (see [Database modes](#database-modes)), delete it again first, so the old instance's containers cannot read it: `aws secretsmanager delete-secret --secret-id <stack>-<id>/broch-db-admin-password --force-delete-without-recovery`. Attach the volume again, give the old instance its Elastic IP back and start it. Do not count on the rollback to return the address: the site does not answer until the old instance holds it, and `associate-address` is safe if it already does. `<public-ip>` is the stack's `PublicIp` output:
+
+```sh
+aws ec2 attach-volume --volume-id <volume-id> --instance-id <instance-id> --device /dev/sdf
+aws ec2 wait volume-in-use --volume-ids <volume-id>
+aws ec2 associate-address --instance-id <instance-id> --allocation-id \
+  "$(aws ec2 describe-addresses --public-ips <public-ip> --query 'Addresses[0].AllocationId' --output text)"
+aws ec2 start-instances --instance-ids <instance-id>
+```
+
+If an update that replaces the instance fails and you never stopped the old one, it still holds the volume, so run only the `associate-address` command: the failed update may have moved the address.
+
+**If the stack stops in `UPDATE_ROLLBACK_FAILED` on `ElasticIpAssociation`,** the address was still on at the update. This has been seen after a recovery, whose association CloudFormation did not make: the update refused the address, and so did its rollback. Run the two address commands from step 2, then `aws cloudformation continue-update-rollback --stack-name <stack>`. When the stack reaches `UPDATE_ROLLBACK_COMPLETE`, recover as above.
 
 **A stack re-create is the risky path**: a fresh launch from a newer copy of the template defaults `BrochVersion` to the *latest* release — newer than your database if you have not upgraded since. It also generates a new master key unless you enter one. Before deleting the old stack, note its **Parameters** tab and enter that `BrochVersion` in the new one, and enter the master key you saved (see [The master key](#the-master-key)) as `BrochMasterKey`.
 
@@ -312,6 +337,8 @@ Where to find the version you were running: the (old) stack's **Parameters** tab
 
 Note the stack's id before you delete it: the two secrets the delete keeps (below) carry it in their names.
 
+With `DnsSubzone=Create`, first remove the NS records for the Broch host at your domain's DNS provider (and, with `DnsAutoRecords=Manual`, your A records in the created zone): the delete removes the zone, and a delegation left pointing at it can be taken over (see [A Route 53 zone for Broch only](#a-route-53-zone-for-broch-only--dnssubzonecreate)).
+
 ```sh
 STACK=broch
 STACK_ID=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackId' --output text)
@@ -319,7 +346,7 @@ ID=${STACK_ID##*/}    # the last "/" field of the StackId; keep it with your not
 aws cloudformation delete-stack --stack-name "$STACK"
 ```
 
-The RDS instance is created with a `Snapshot` deletion policy — a final snapshot is taken on delete (`ExistingDatabase` deployments leave your DB untouched). In `Local` mode the on-box Postgres data volume likewise has a `Snapshot` deletion policy — a final EBS snapshot is taken on delete; to reuse that data, create the new stack with `DataVolumeSnapshotId` set to that snapshot (find it by its `<stack>-data` Name tag), `DataVolumeAz` set to the new subnet's AZ, `DataVolumeSize` at least the snapshot's size, the same `LocalDbAdminPassword` and `BrochVersion`, and the old stack's master key as `BrochMasterKey`.
+The RDS instance is created with a `Snapshot` deletion policy — a final snapshot is taken on delete (`ExistingDatabase` deployments leave your DB untouched). In `Local` mode the on-box Postgres data volume likewise has a `Snapshot` deletion policy — a final EBS snapshot is taken on delete; to reuse that data, create the new stack with `DataVolumeSnapshotId` set to that snapshot (find it by its `<stack>-data` Name tag), `DataVolumeAz` set to the new subnet's AZ, `DataVolumeSize` at least the snapshot's size, the same `LocalDbAdminPassword` and `BrochVersion`, and the old stack's master key as `BrochMasterKey`. In the other modes the data volume leaves a final snapshot too, holding Caddy's certificates, their private keys and its ACME account. A new stack can reuse them the same way (`DataVolumeSnapshotId` and `DataVolumeAz`), if the snapshot fits its 4 GiB volume: a `Local` stack's snapshot does not. Delete the snapshot when you no longer need it: it costs a little storage each month, and it holds those private keys.
 
 **Two secrets stay.** Those final snapshots are useless without what decrypts and opens them, so `delete-stack` keeps:
 
@@ -347,11 +374,9 @@ aws secretsmanager list-secrets \
   --output table
 ```
 
-A stack **upgraded from an older template version** in `Local` mode can also have a `<stack>/broch-local-db-password` entry with no id: the pre-upgrade password, kept when that upgrade replaced the secret, and possibly the one your data uses (see the [`Local` mode](#database-modes) description). It belongs to the stack name, not to one stack: the exact-stack list above doesn't show it, and in the list of every retained secret it is the one entry with no id, which the id comparison can't clear. Delete it the same way only once no stack of that name, and no snapshot you keep, uses that password.
+The stack's other Secrets Manager entries are **deleted at once**: CloudFormation deletes them with no recovery window, on a stack delete and when an update removes one (for example switching a certificate from inline to a secret ARN). Neither a **redeploy under the same stack name** nor a retry after a rolled-back first deploy collides with the retained secrets: every secret name carries the stack instance's unique id, so the new stack gets fresh names. The deleted ones hold nothing a later deploy needs: the RDS master and `broch_app` passwords belonged to the RDS instance the delete removed (a database restored from its final snapshot keeps them, so set a new master password with `aws rds modify-db-instance --master-user-password` before you use it, then a new `broch_app` password with `ALTER ROLE`, and connect Broch as `broch_app` with `ExistingDatabase`), and with `ExistingServer` the `brochdb` database stays on your server, where the next stack's first boot sets the `broch` role's password again.
 
-The stack's other Secrets Manager entries are **deleted at once**: CloudFormation deletes them with no recovery window, on a stack delete and when an update removes one (for example switching a certificate from inline to a secret ARN). Neither a **redeploy under the same stack name** nor a retry after a rolled-back first deploy collides with the retained secrets: every secret name carries the stack instance's unique id, so the new stack gets fresh names. The deleted ones hold nothing a later deploy needs: the RDS master password belonged to the RDS instance the delete removed (a database restored from its final snapshot keeps that password, so set a new one with `aws rds modify-db-instance --master-user-password` before you use it), and with `ExistingServer` the `brochdb` database stays on your server, where the next stack's first boot sets the `broch` role's password again.
-
-The Elastic IP gate function's CloudWatch log group (under `/aws/lambda/<stack>-…`) is created by Lambda, not the stack, so `delete-stack` leaves it behind. To remove it, find its name and delete it:
+The two Lambda functions' CloudWatch log groups (under `/aws/lambda/<stack>-…`) are created by Lambda, not the stack, so `delete-stack` leaves them behind. To remove them, find their names and delete each:
 
 ```sh
 aws logs describe-log-groups --log-group-name-prefix /aws/lambda/broch- --query 'logGroups[].logGroupName'
@@ -364,10 +389,49 @@ The template is lint-validated (`cfn-lint`) and the appliance boot path is exerc
 (create → boot-to-healthy → teardown). Before relying on it in production, validate the specific
 configuration you intend to run in a non-production account — in particular the automatic-certificate
 path for your `DnsProvider` (including the default Route 53 instance-role DNS-01) and the
-`ExistingDatabase` / `ExistingServer` database modes. `NewServer` and `Local` (including the EBS
-data-volume mount and device resolution) are live-deployed in CI on the stock Ubuntu AMI, with a
-bring-your-own certificate given inline; `NewServer` with a supplied master key, `Local` with a generated one. Both lanes
-also check that the Elastic IP is on the instance before its database traffic, and upgrade in place by a `BrochVersion` stack
-update (metadata-only, same instance, healthy on the new version). Restoring `Local` from
-`DataVolumeSnapshotId`, bringing your own Elastic IP, a certificate from your own Secrets Manager secrets
-and its hourly renewal, and the downgrade and bad-tag guards are not exercised in CI.
+`ExistingDatabase` database mode. `NewServer`, `Local` (including the EBS
+data-volume mount and device resolution) and `ExistingServer` are live-deployed in CI on the stock Ubuntu AMI, on a
+placeholder domain where no certificate is issued (the lanes check broch's health on the instance);
+`NewServer` and `ExistingServer` with a supplied master key, `Local` with a generated one. `ExistingServer`
+runs against a private RDS PostgreSQL with `DbSslMode=VerifyFull`, and checks from broch's own network
+namespace, with the instance role, that the admin password's secret is gone after the carve. That lane
+deletes its Broch stack and its database server stack when it ends, and a scheduled cleanup removes any a cut-off run
+leaves behind. The lanes
+also check that the Elastic IP is on the instance before its database traffic, upgrade in place by a `BrochVersion` stack
+update (metadata-only, same instance, healthy on the new version), reboot once (broch healthy and Caddy reaching
+it afterwards; not `ExistingServer`), and rebuild the instance by the steps under
+[Recovering](#recovering-an-existing-installation). A `DbServerPort` other than 5432 is not deployed in CI. Restoring `Local` from
+`DataVolumeSnapshotId`, bringing your own Elastic IP, leaving `UPDATE_ROLLBACK_FAILED`, the refusal of a
+`DataVolumeAz` or `DataVolumeSnapshotId` change, the downgrade and bad-tag guards, and an `ExistingServer` update that changes `DbAdminPassword` or the stack's tags are not exercised in CI.
+
+<a id="first-run-identity-setup"></a>
+
+## Sign-in setup
+
+A fresh install starts in sign-in setup (Broch 2.1.0 and later): Broch has no identity provider until you set one up in the app.
+
+> **Already set sign-in up, and Broch asks for a setup token again?** The master key is probably wrong. Don't set sign-in up again: see [Correct a wrong master key](#correct-a-wrong-master-key).
+
+After boot, open the `SetupUrl` output. The stack generates a setup token (44 letters and digits) into Secrets Manager as `<stack>-<id>/broch-setup-token`, and the instance reads it at first boot as `BROCH_SETUP_TOKEN`. Read it with your own AWS credentials, which need `secretsmanager:GetSecretValue` on that secret: run the command in the `SetupTokenCommand` output, or open the `SetupTokenSecretArn` secret in the Secrets Manager console and choose **Retrieve secret value**. Nothing on the instance prints the token, so no Session Manager session is needed; it appears only where you read it, so make sure your own terminal or session recording won't capture it.
+
+Enter it on the setup page, enter and test your company identity provider, then sign in as a company administrator. Broch saves the provider only when that test sign-in succeeds, and setup then closes. The setup token grants no license or tunnel entitlement.
+
+The token does not expire, but Broch accepts it **once per server start**, and only while no identity provider is saved. If a setup session ends before the provider is saved (you closed it, it timed out, or the test sign-in failed), restart Broch to accept the token again: `sudo systemctl restart broch` in a Session Manager shell (`SsmCommand` output). Setup also reopens later if you clear the provider with `--reset-setup --clear-identity` (below), and then the same token works again after a restart. If Broch has a saved provider but cannot read it because the master key is wrong, it does not accept this token: it writes a one-time token to a file in the Broch container instead (read it as described below) and asks for that on the setup page. Don't set sign-in up again then: [correct the key](#correct-a-wrong-master-key).
+
+Keep it as private as the master key, and once sign-in works, take it off the instance: delete the `BROCH_SETUP_TOKEN` line from `/opt/broch/.env` and run `sudo systemctl restart broch`. Should setup ever reopen after that, Broch writes a one-time token file instead (`sudo docker exec broch-broch-1 cat /app/broch-setup-token`, valid 60 minutes; read it only in a session that does not record output). The instance reads the secret at first boot only: changing it in Secrets Manager does not reach a running instance (edit the `.env` line, keeping at least 32 characters, and restart broch, or replace the instance), and a replaced instance reads it again, so don't delete the secret: the stack owns it and deletes it with the stack, and an instance replacement without it fails its first boot.
+
+To start sign-in setup again (for example, locked out by a broken provider), run `sudo docker exec broch-broch-1 dotnet Broch.Api.dll --reset-setup --clear-identity` in a Session Manager shell. With the `BROCH_SETUP_TOKEN` line still in `.env`, the reset does not re-arm that token: run `sudo systemctl restart broch`, then use it as above. With the line taken off, use the token file instead.
+
+## Developer Access (optional)
+
+Set `AccessSubdomain`, such as `access`, distinct from `ShareSubdomain`. The template derives `access.<DnsZone>`; the domains must neither overlap nor sit above/below one another. Create `*.access.<DnsZone> A 127.200.0.1` manually, without a DNS proxy: Access names resolve to each developer's computer, never to the VM. The `AccessDnsHint` output repeats the record.
+
+Caddy issues the `*.access.<DnsZone>` certificate by DNS-01 with the same credential as the Broch host, so that credential's zone must contain the Access domain too. A delegated Share-only zone cannot issue that wildcard, and first boot stops with a message saying so: use a zone that holds both names, or deploy [Docker Compose `with-postgres-byo-cert`](../../docker-compose/with-postgres-byo-cert/) with your own Access certificate. With Cloudflare, `DnsZoneName` (when set) must contain the Access domain; base and ancestor zones are accepted case-insensitively. Route53 ignores `DnsZoneName` and checks the actual `HostedZoneId` authority during deployment, with read permission scoped to that zone; if that read keeps failing, first boot logs a warning and continues, and Caddy still tries the order. DNS write permissions are unchanged.
+
+A separate `access-cert` service copies the certificate and key Caddy issued to a volume Broch mounts read-only, with a group-readable private key, and copies each renewal; Broch checks renewed files while in use and never stores the key.
+
+Set `AccessSubdomain` when you create the stack. The instance applies it at first boot only: a stack update that changes it stops and starts the instance (Share is down meanwhile) without applying anything.
+
+For a later domain change, create the new wildcard loopback DNS record first. On the VM, update `BROCH_ACCESS_DOMAIN` in `/opt/broch/.env` and, from `/opt/broch`, run `sudo docker compose up -d --force-recreate caddy access-cert broch`; Caddy issues the new certificate and Broch takes the new domain: it reads the Access domain only from the deployment, never from the app. Inspect certificate health in Configuration → Access before moving endpoints. Keep the new domain inside the credential's zone. Broch does not start with an Access domain it refuses (for example one equal to, under or above the Share host, of one label, or ending in a numeric label), and Share stops with it: if it does not come back, read `sudo docker logs broch-broch-1`, correct the line and run the command again. A replaced instance writes `.env` from the stack's `AccessSubdomain`, not from this hand-edited line: when an update replaces the instance, set `AccessSubdomain` to the new subdomain in that update.
+
+Configure groups/policies and endpoints and assign Access seats. Access uses the existing HTTPS endpoint, with no extra public ingress port.
