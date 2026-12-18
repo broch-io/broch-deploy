@@ -1,0 +1,146 @@
+name: Set up Broch
+description: >-
+  Install the Broch CLI and point it at your Broch server, so the job can reach Developer
+  Access and Share as a workload with its own GitHub OIDC token.
+author: Broch
+
+inputs:
+  server-url:
+    description: Your Broch server's URL, for example https://broch.example.com.
+    required: true
+  audience:
+    description: >-
+      The audience the job's GitHub OIDC token must name, when your Broch trusted issuer
+      expects one other than the server URL. Leave it out to use the server URL.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Check the job and the inputs
+      id: check
+      shell: bash
+      env:
+        SERVER_URL: ${{ inputs.server-url }}
+        AUDIENCE: ${{ inputs.audience }}
+        # Exits 0 on Node.js 22.19 or later; the same text in both steps.
+        NODE_FLOOR_CHECK: >-
+          const [major, minor] = process.versions.node.split(".").map(Number);
+          process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1);
+      run: |
+        set -euo pipefail
+        fail() { echo "::error title=setup-broch::$1"; exit 1; }
+
+        if [ "${RUNNER_OS:-}" != "Linux" ]; then
+          fail "This Action runs on Linux runners (this one is ${RUNNER_OS:-unknown}). Use one, for example runs-on: ubuntu-latest."
+        fi
+
+        # GitHub gives a step these two only when the job may request an OIDC token. The Broch
+        # CLI asks the runner for that token itself; without it the CLI cannot sign in.
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          fail "This job cannot request a GitHub OIDC token, which Broch needs to sign it in as a workload. Add 'permissions: id-token: write' to the job or the workflow. (GitHub never gives the token to a pull request from a fork.)"
+        fi
+
+        # Both values are written to GITHUB_ENV below: a line break would start another variable.
+        nl=$'\n'
+        cr=$'\r'
+        case "$SERVER_URL" in
+          *"$nl"*|*"$cr"*) fail "The server-url input must be a single line." ;;
+        esac
+        case "$AUDIENCE" in
+          *"$nl"*|*"$cr"*) fail "The audience input must be a single line." ;;
+        esac
+        if [ -z "${SERVER_URL//[[:space:]]/}" ]; then
+          fail "The server-url input is empty: give it your Broch server's URL, for example https://broch.example.com."
+        fi
+        # This Action cannot unset a variable an earlier step set, so a run without an audience
+        # would leave the CLI using that earlier audience for this run's server.
+        if [ -z "${AUDIENCE//[[:space:]]/}" ] && [ -n "${BROCH_WORKLOAD_AUDIENCE+x}" ]; then
+          fail "BROCH_WORKLOAD_AUDIENCE is already set in this job, and this run gives no audience input, so the CLI would keep that audience for this server. If an earlier run of this Action set it, give this run's audience input (the server URL, to use the default). If the workflow's env sets it, remove it there and give the audience input instead."
+        fi
+
+        # The CLI needs Node.js 22.19 or later (its package's engines). Use the runner's Node when
+        # it is new enough; the install step checks again after any setup.
+        if command -v node >/dev/null 2>&1 && node -e "$NODE_FLOOR_CHECK"; then
+          echo "setup-node=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "setup-node=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Node.js for the Broch CLI
+      if: steps.check.outputs.setup-node == 'true'
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: "22"
+        package-manager-cache: false
+
+    - name: Install the Broch CLI
+      shell: bash
+      env:
+        # The CLI this Action installs: the Broch version this repository pins in
+        # scripts/BROCH_VERSION. scripts/bump-broch-version.py rewrites both lines; never edit
+        # them by hand.
+        BROCH_CLI_VERSION: "2.1.3"
+        BROCH_CLI_INTEGRITY: "sha512-LZDzPhstIHuSL0osZQVPKhKkktg3HeiawpCe1xRW2bC+iHZCY+Om9iVXsRihCJUPW2/OrI2+AUIYAz6LH0VJXg=="
+        SERVER_URL: ${{ inputs.server-url }}
+        AUDIENCE: ${{ inputs.audience }}
+        # Exits 0 on Node.js 22.19 or later; the same text in both steps.
+        NODE_FLOOR_CHECK: >-
+          const [major, minor] = process.versions.node.split(".").map(Number);
+          process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1);
+      run: | # zizmor: ignore[github-env] its own directory and the author's one-line inputs, no event data
+        set -euo pipefail
+        fail() { echo "::error title=setup-broch::$1"; exit 1; }
+
+        if ! node_bin="$(command -v node)" || ! "$node_bin" -e "$NODE_FLOOR_CHECK"; then
+          fail "The Broch CLI needs Node.js 22.19 or later, and the Node.js on PATH is older (or missing)."
+        fi
+        # A directory of its own for each run of the Action, so a failed second run in one job
+        # leaves an earlier install as it was.
+        root="$(mktemp -d "$RUNNER_TEMP/setup-broch.XXXXXX")"
+        case "$root$node_bin" in
+          *"'"*) fail "The runner's paths contain a quote character, which this Action does not support." ;;
+        esac
+        mkdir "$root/bin"
+
+        # The npm package, checked against the integrity pinned above before anything in it runs.
+        # It is unpacked and run as is (its bundle is self-contained), so no npm install runs:
+        # no install scripts, and no dependency is resolved at install time.
+        tarball="$root/cli.tgz"
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 3 \
+          --connect-timeout 30 --max-time 120 --retry-max-time 300 \
+          --output "$tarball" "https://registry.npmjs.org/@broch/cli/-/cli-${BROCH_CLI_VERSION}.tgz" \
+          || fail "Could not download the Broch CLI ${BROCH_CLI_VERSION} from the npm registry."
+        actual="sha512-$("$node_bin" -e '
+          const crypto = require("crypto");
+          const fs = require("fs");
+          process.stdout.write(crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"));
+        ' "$tarball")"
+        if [ "$actual" != "$BROCH_CLI_INTEGRITY" ]; then
+          fail "The downloaded Broch CLI ${BROCH_CLI_VERSION} does not match the integrity this Action pins; nothing was installed."
+        fi
+        tar -xzf "$tarball" -C "$root"
+        rm -f "$tarball"
+
+        printf '#!/bin/sh\nexec '\''%s'\'' '\''%s'\'' "$@"\n' "$node_bin" "$root/package/dist/cli.js" > "$root/bin/broch"
+        chmod +x "$root/bin/broch"
+        nl=$'\n'
+        reported="$("$root/bin/broch" --version)" || fail "The installed Broch CLI did not start."
+        case "$nl$reported$nl" in
+          *"$nl$BROCH_CLI_VERSION$nl"*) ;;
+          *) fail "The installed Broch CLI does not report version ${BROCH_CLI_VERSION}." ;;
+        esac
+
+        # Putting the CLI on PATH and the server URL in the environment is this Action's job.
+        # Nothing here comes from an untrusted event: the PATH entry is this step's own
+        # directory, and the two inputs are the workflow author's, checked above to be one line
+        # each, so neither can add a variable of its own.
+        echo "$root/bin" >> "$GITHUB_PATH"
+        server_url="$(printf '%s' "$SERVER_URL" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        printf 'BROCH_SERVER_URL=%s\n' "$server_url" >> "$GITHUB_ENV"
+        audience="$(printf '%s' "$AUDIENCE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if [ -n "$audience" ]; then
+          printf 'BROCH_WORKLOAD_AUDIENCE=%s\n' "$audience" >> "$GITHUB_ENV"
+        fi
+        echo "Installed the Broch CLI ${BROCH_CLI_VERSION} for ${server_url}."

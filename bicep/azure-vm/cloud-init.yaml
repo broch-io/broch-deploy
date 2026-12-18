@@ -11,13 +11,17 @@
 # Caddy is the prebuilt ghcr.io/broch-io/broch-caddy image (pulled, not built).
 #
 # Only /opt/broch/.env is templated, from that template's .env.example surface, and only its
-# NON-secret keys are substituted here. The SECRETS (BROCH_MASTER_KEY, the DB credential,
-# AUTHENTICATION__CLIENTSECRET, the DNS-01 tokens) are NOT in this file or in customData -- they are
+# NON-secret keys are substituted here. The SECRETS (BROCH_MASTER_KEY, BROCH_SETUP_TOKEN, the DB
+# credential, the DNS-01 tokens) are NOT in this file or in customData -- they are
 # stored in Key Vault and fetched at boot by the VM's user-assigned identity (the kv-fetch runcmd),
-# which appends them to .env. BROCH_MASTER_KEY is the at-rest encryption root -- always
+# which appends them to .env. Not so the registry token: main.bicep substitutes it into customData
+# (README, "Still in customData"). Caddy issues every certificate itself (ACME DNS-01), so no
+# certificate or key travels in customData. BROCH_MASTER_KEY is the at-rest encryption root -- always
 # customer-supplied (required, >=32 chars), never generated; re-supplied (same value) on every
 # deploy and retry. For an Existing DB it must be the key that DB was encrypted with (a fresh key
-# can't decrypt stored state). Telemetry/logging and the license are configured IN-APP (Admin UI).
+# can't decrypt stored state). Telemetry/logging and the license are configured IN-APP (Admin UI), and
+# so is sign-in: a fresh install starts in sign-in setup, unlocked with the setup token the deployer
+# supplies (main.bicep's required setupToken, fetched like the other secrets).
 #
 # Placeholders (UPPER_SNAKE, double-underscore delimited) are substituted by
 # main.bicep before base64. The base64 blobs are pure base64 (no underscores), so
@@ -57,31 +61,13 @@ write_files:
     content: __TLS_CADDY_B64__
 
   # Automatic A-record config the Caddyfile's global block imports. Empty stub by default so the
-  # import ALWAYS resolves (Manual + Byo keep it empty; a failed render leaves this valid, not a
+  # import ALWAYS resolves (Manual keeps it empty; a failed render leaves this valid, not a
   # missing-file boot failure). The runcmd below overwrites it with a caddy-dynamicdns block when
   # dnsAutoRecords=Auto.
   - path: /opt/broch/dynamic-dns.caddy
     permissions: "0644"
     content: |
-      # Automatic A-records disabled (dnsAutoRecords=Manual or Byo-cert). Manage DNS yourself.
-
-  # BYO-cert mode: the supplied wildcard cert + key. Empty in Auto mode (Caddy ignores them).
-  - path: /opt/broch/certs/fullchain.pem
-    permissions: "0644"
-    encoding: b64
-    content: __TLS_CERT_B64__
-
-  - path: /opt/broch/certs/privkey.pem
-    permissions: "0600"
-    encoding: b64
-    content: __TLS_KEY_B64__
-
-  # GoogleCloudDns mode: the service-account JSON Caddy reads via GOOGLE_APPLICATION_CREDENTIALS.
-  # Empty for every other provider. Lives in the certs dir already mounted into the Caddy container.
-  - path: /opt/broch/certs/gcp-sa.json
-    permissions: "0600"
-    encoding: b64
-    content: __GCP_SA_JSON_B64__
+      # Automatic A-records disabled (dnsAutoRecords=Manual). Manage DNS yourself.
 
   - path: /opt/broch/.env
     permissions: "0600"
@@ -98,39 +84,37 @@ write_files:
       # value literally (unquoted, it trims the value, cuts it at " #" and expands any $VAR in it).
       # main.bicep refuses, at preflight, the few values single quotes can't carry. BROCH_VERSION and
       # BROCH_IMAGE stay bare: the template sets them, and upgrade tooling reads them with sed.
+      # BROCH_LOG_VOLUME is a fixed path the template sets, so it is bare too.
       COMPOSE_PROJECT_NAME=broch
+      # Broch's log files (when turned on in the admin app; about 8 GB) go in this host directory on
+      # the OS disk, not in a named volume on the data disk, so logs never take the space of the
+      # certificate store or, in Local mode, the database. A full OS disk still stops Docker.
+      BROCH_LOG_VOLUME=/var/log/broch
       BROCH_VERSION=__BROCH_VERSION__
       BROCH_IMAGE=__BROCH_IMAGE__
       BROCH_WILDCARD_HOSTNAME='__WILDCARD_HOSTNAME__'
+      # Developer Access domain, <accessSubdomain>.<dnsZone> (empty = Access off). The compose hands it
+      # to broch (API__ACCESSDOMAINNAME) and to Caddy, which issues *.<domain> with the DNS credential.
+      BROCH_ACCESS_DOMAIN='__ACCESS_DOMAIN__'
       # Seed for broch's public-IP setting (compose maps it to API__PUBLICIP). This is the Static
       # public IP this template allocated -- broch serves it to caddy-dynamicdns for the apex+wildcard
-      # A records (so auto-DNS points at the IP we KNOW, not one caddy discovers), and an admin can
-      # override it at runtime in broch. Always the VM's IP; inert in Manual/Byo (the dynamic-dns.caddy
+      # A records (so auto-DNS points at the IP we KNOW, not one caddy discovers, and broch asks no
+      # outside service for it). Always the VM's IP; inert in Manual (the dynamic-dns.caddy
       # stub has no dynamic_dns block there, so nothing fetches it). Non-secret (it's published in DNS).
       BROCH_PUBLIC_IP='__PUBLIC_IP__'
       CADDY_ACME_EMAIL='__CADDY_ACME_EMAIL__'
       # Azure DNS credentials for Caddy's ACME DNS-01 challenge (issuing the wildcard
-      # TLS cert by writing TXT records in your DNS zone). These are NOT sign-in/identity
-      # credentials -- those are the AUTHENTICATION__* keys below. Managed-identity mode
+      # TLS cert by writing TXT records in your DNS zone). These are NOT sign-in credentials:
+      # sign-in is set up in the app. Managed-identity mode
       # uses only subscription + resource group; service-principal mode adds tenant/client/secret
       # (the client SECRET is appended at boot from Key Vault, see the kv-fetch step below).
       AZURE_DNS_SUBSCRIPTION_ID='__AZURE_SUBSCRIPTION_ID__'
       AZURE_DNS_RESOURCE_GROUP='__AZURE_DNS_RESOURCE_GROUP__'
       AZURE_DNS_TENANT_ID='__AZURE_TENANT_ID__'
       AZURE_DNS_CLIENT_ID='__AZURE_CLIENT_ID__'
-      GCP_PROJECT='__GCP_PROJECT__'
-      GOOGLE_APPLICATION_CREDENTIALS='__GOOGLE_APP_CREDS_PATH__'
-      AUTHENTICATION__PROVIDER='__AUTH_PROVIDER__'
-      AUTHENTICATION__CLIENTID='__AUTH_CLIENT_ID__'
-      AUTHENTICATION__ADMINROLES='__AUTH_ADMIN_ROLES__'
-      AUTHENTICATION__DOMAIN='__AUTH_DOMAIN__'
-      AUTHENTICATION__TENANTID='__AUTH_TENANT_ID__'
-      AUTHENTICATION__INSTANCE='__AUTH_INSTANCE__'
-      AUTHENTICATION__AUTHORITY='__AUTH_AUTHORITY__'
-      AUTHENTICATION__AUDIENCE='__AUTH_AUDIENCE__'
       # Secrets are NOT written here at deploy time. BROCH_MASTER_KEY, the DB credential
-      # (BROCH_DB_CONNECTION_STRING or POSTGRES_PASSWORD), AUTHENTICATION__CLIENTSECRET, and the DNS-01
-      # tokens (CLOUDFLARE_API_TOKEN / AZURE_DNS_CLIENT_SECRET / AWS_* / DO_AUTH_TOKEN) are fetched from
+      # (BROCH_DB_CONNECTION_STRING or POSTGRES_PASSWORD), the DNS-01 tokens
+      # (CLOUDFLARE_API_TOKEN / AZURE_DNS_CLIENT_SECRET / AWS_*) and BROCH_SETUP_TOKEN are fetched from
       # Key Vault at boot by the VM's user-assigned identity and APPENDED to this file by the kv-fetch
       # runcmd below -- so they never enter customData or the cloud-init logs.
 
@@ -174,6 +158,9 @@ runcmd:
     fi
 
   - chmod 0600 /opt/broch/.env
+  # The log directory .env's BROCH_LOG_VOLUME names, owned by the image's non-root user (UID 1654) so
+  # broch can write it as that user too; it runs as root by default.
+  - install -d -m 0750 -o 1654 -g 1654 /var/log/broch
 
   # Automatic apex + wildcard A records (dnsAutoRecords=Auto): render the caddy-dynamicdns block into
   # /opt/broch/dynamic-dns.caddy so Caddy keeps them pointed at this VM's public IP, reusing the SAME
@@ -181,9 +168,10 @@ runcmd:
   # populated by the kv-fetch below -- so no secret value is written here). ip_source is broch: Caddy
   # fetches the IP from broch's internal /internal/public-ip endpoint every check_interval. broch is
   # the source of truth for the IP -- seeded at deploy from the Static public IP we allocated
-  # (BROCH_PUBLIC_IP above) and admin-overridable at runtime -- so the record points at the IP we KNOW,
-  # not one Caddy has to discover (no egress==ingress assumption). If broch is briefly down, Caddy just
-  # retries next interval and never blanks the record. Manual/Byo leave the empty write_files stub in
+  # (BROCH_PUBLIC_IP above) -- so the record points at the IP we KNOW, not one Caddy has to
+  # discover (no egress==ingress assumption). broch answers only this local fetch, not a request
+  # Caddy proxies from the public hostname. If broch is briefly down, Caddy just
+  # retries next interval and never blanks the record. Manual leaves the empty write_files stub in
   # place. Best-effort: a failure must never block the deploy -- Caddy still boots and DNS stays manual.
   - |
     if [ "__DNS_AUTO_RECORDS__" = "Auto" ]; then
@@ -193,8 +181,9 @@ runcmd:
       DNS_ZONE=$(printf %s '__DNS_ZONE_B64__' | base64 -d)
       SUB=$(printf %s '__SHARE_SUBDOMAIN_B64__' | base64 -d)
       ZONE_NAME=$(printf %s '__DNS_ZONE_NAME_B64__' | base64 -d)
-      # The public host tls.caddy serves / the URLs use, composed from dnsZone + share subdomain.
-      if [ -z "$SUB" ]; then HOST="$DNS_ZONE"; else HOST="$SUB.$DNS_ZONE"; fi
+      # The public host tls.caddy serves / the URLs use, composed from dnsZone + share subdomain
+      # (never empty: the template refuses a blank shareSubdomain).
+      HOST="$SUB.$DNS_ZONE"
       # The zone auto-DNS WRITES into: dnsZone normally, but for a DELEGATED subdomain the real zone is
       # a subdomain of dnsZone -- passed explicitly as dnsZoneName so we neither assume nor need a
       # runtime SOA lookup. Resolves to the SAME zone the ACME/tls path uses, so a valid cert can no
@@ -213,7 +202,7 @@ runcmd:
       # Dot-terminated zone (canonical libdns FQDN form) for providers whose zone lookup compares
       # verbatim -- ZONE itself must stay bare because the label derivation above strips ".$ZONE".
       ZONE_FQDN="${ZONE%.}."
-      TAIL='\n\tdomains {\n\t\t%s %s %s\n\t}\n\tip_source simple_http http://broch:8080/internal/public-ip\n\tversions ipv4\n\tcheck_interval 5m\n}\n'
+      TAIL='\n\tdomains {\n\t\t%s %s %s\n\t}\n\tip_source simple_http http://localhost:8080/internal/public-ip\n\tversions ipv4\n\tcheck_interval 5m\n}\n'
       # Route53's arm below gets the zone DOT-TERMINATED ("${ZONE%.}." -- canonical libdns FQDN
       # form): libdns/route53's getZoneID compares the configured zone VERBATIM against the API's
       # always-dot-terminated HostedZone.Name, so a bare "zone.tld" is never found ->
@@ -225,8 +214,6 @@ runcmd:
         AzureDns) printf "dynamic_dns {\n\tprovider azure {\n\t\tsubscription_id {env.AZURE_DNS_SUBSCRIPTION_ID}\n\t\tresource_group_name {env.AZURE_DNS_RESOURCE_GROUP}\n\t}$TAIL" "$ZONE" "$APEX" "$STAR" > /opt/broch/dynamic-dns.caddy ;;
         AzureDnsServicePrincipal) printf "dynamic_dns {\n\tprovider azure {\n\t\tsubscription_id {env.AZURE_DNS_SUBSCRIPTION_ID}\n\t\tresource_group_name {env.AZURE_DNS_RESOURCE_GROUP}\n\t\ttenant_id {env.AZURE_DNS_TENANT_ID}\n\t\tclient_id {env.AZURE_DNS_CLIENT_ID}\n\t\tclient_secret {env.AZURE_DNS_CLIENT_SECRET}\n\t}$TAIL" "$ZONE" "$APEX" "$STAR" > /opt/broch/dynamic-dns.caddy ;;
         Route53) printf "dynamic_dns {\n\tprovider route53 {\n\t\taccess_key_id {env.AWS_ACCESS_KEY_ID}\n\t\tsecret_access_key {env.AWS_SECRET_ACCESS_KEY}\n\t}$TAIL" "$ZONE_FQDN" "$APEX" "$STAR" > /opt/broch/dynamic-dns.caddy ;;
-        GoogleCloudDns) printf "dynamic_dns {\n\tprovider googleclouddns {\n\t\tgcp_project {env.GCP_PROJECT}\n\t}$TAIL" "$ZONE" "$APEX" "$STAR" > /opt/broch/dynamic-dns.caddy ;;
-        DigitalOcean) printf "dynamic_dns {\n\tprovider digitalocean {env.DO_AUTH_TOKEN}$TAIL" "$ZONE" "$APEX" "$STAR" > /opt/broch/dynamic-dns.caddy ;;
       esac
       chmod 0644 /opt/broch/dynamic-dns.caddy
       fi

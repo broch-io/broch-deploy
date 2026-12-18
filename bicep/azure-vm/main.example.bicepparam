@@ -1,5 +1,5 @@
 // Example parameters for main.bicep. Copy to a local `main.bicepparam` and fill in.
-// DO NOT commit real secrets — pass cloudflareApiToken / authClientSecret on the
+// DO NOT commit real secrets — pass brochMasterKey / cloudflareApiToken on the
 // CLI (--parameters) or via Key Vault references instead, and keep your real
 // .bicepparam out of git.
 using 'main.bicep'
@@ -16,8 +16,15 @@ using 'main.bicep'
 
 // Master key — REQUIRED (>=32 chars). The at-rest encryption root; generate with
 // `openssl rand -base64 48` and supply the SAME value on every (re)deploy. For an existing DB,
-// use that database's key (a different key can't decrypt its data). Prefer --parameters over committing.
+// use that database's key (a different key can't decrypt its data: Broch keeps it and starts
+// unconfigured until it gets the right key; a change an admin makes meanwhile replaces what it kept).
+// Prefer --parameters over committing.
 param brochMasterKey = '<run: openssl rand -base64 48>' // placeholder is <32 chars on purpose — @minLength rejects it until you replace it
+
+// Setup token — REQUIRED (>=32 chars). The one-time token you enter on the setupUrl page to set sign-in
+// up in the app; generate it with `openssl rand -hex 32` and save it until sign-in is set up (README
+// "Sign-in setup"). Prefer --parameters over committing.
+param setupToken = '<run: openssl rand -hex 32>' // placeholder is <32 chars on purpose — @minLength rejects it until you replace it
 
 // --- Database: Existing (bring your own) | Managed (provision a private Flex Server) | Local (on the VM) ---
 param databaseMode = 'Existing'
@@ -39,12 +46,13 @@ param databaseConnectionString = 'Host=mydb.postgres.database.azure.com;Database
 
 // --- Domain + TLS (bring your own domain) ---
 // The public hostname is composed from the zone + share subdomain: this serves
-// broch.example.com and *.broch.example.com. Set shareSubdomain = '' to serve at the apex.
+// broch.example.com and *.broch.example.com. shareSubdomain is required: Broch does not run at the apex.
 param dnsZone = 'example.com'
 param shareSubdomain = 'broch'
-param certMode = 'Auto' // Auto (Let's Encrypt) | Byo (your own cert)
+// Caddy issues the certificates from Let's Encrypt (ACME DNS-01). Need your own certificate? Use the
+// Docker Compose with-postgres-byo-cert variant instead of this template.
 param acmeEmail = 'ops@example.com'
-// DNS-01 provider (certMode=Auto). Pick one and set its credentials:
+// DNS-01 provider. Pick one and set its credentials:
 param dnsProvider = 'Cloudflare'
 param cloudflareApiToken = '<cloudflare-zone-dns-token>' // Zone:Read + DNS:Edit; prefer --parameters
 // Azure DNS (zone in this subscription; dnsZoneResourceGroup is required) — managed identity. The
@@ -62,35 +70,24 @@ param cloudflareApiToken = '<cloudflare-zone-dns-token>' // Zone:Read + DNS:Edit
 // param dnsProvider        = 'Route53'
 // param awsAccessKeyId     = '<aws-access-key-id>'
 // param awsSecretAccessKey = '<aws-secret-access-key>' // prefer --parameters
-// Google Cloud DNS:
-// param dnsProvider        = 'GoogleCloudDns'
-// param gcpProject         = '<gcp-project-id>'
-// param gcpCredentialsJson = '<base64 service-account JSON>' // prefer --parameters
-// DigitalOcean:
-// param dnsProvider = 'DigitalOcean'
-// param doAuthToken = '<do-api-token>'                 // prefer --parameters
-// Byo cert (set certMode = 'Byo'):
-// param tlsCertificate    = '<base64 PEM fullchain>'   // prefer --parameters
-// param tlsCertificateKey = '<base64 PEM private key>' // prefer --parameters
+// A new Azure DNS zone for broch.example.com only, created in this resource group: no token and no
+// access to example.com's zone. Add the subzoneNameServers output as NS records for broch.example.com
+// at example.com's DNS provider. Developer Access stays off with it.
+// param dnsProvider          = 'AzureDns'
+// param dnsSubzone           = 'Create'
+// param dnsZoneResourceGroup = '<this-deployment-resource-group>'
+// Developer Access (optional): Caddy also issues *.access.<dnsZone> with the same credential.
+// param accessSubdomain = 'access'
 
-// --- Identity provider (boot floor — set what your provider needs) ---
-param authProvider = 'Auth0'
-param authClientId = '<client-id>'
-param authClientSecret = '<client-secret>' // prefer --parameters over committing
-param authAdminRoles = 'broch_admin'
-param authDomain = 'your-tenant.auth0.com'
-param authAudience = '<your-auth0-api-identifier>' // Auth0: required — the API your app has user access to
-// AzureAd: set authTenantId + authInstance (https://login.microsoftonline.com/) instead of authDomain + authAudience.
-// EntraExternalId: the same, with authInstance = https://<tenant>.ciamlogin.com/.
-// Generic OIDC: set authAuthority.
-
+// Sign-in is set up IN-APP after the deploy, not here: open the setupUrl output and enter the
+// setupToken above (README, "Sign-in setup").
 // Telemetry, logging, and the license are configured IN-APP (Admin UI) after first
-// sign-in — not here. The central server URL defaults to https://api.broch.io in code.
+// sign-in too. The central server URL defaults to https://api.broch.io in code.
 
 // --- Optional ---
 // param vmSize   = 'Standard_B2ps_v2' // ARM64; check family quota/availability in your region
 // param imageSku = 'server-arm64'     // required with an ARM64 vmSize
-// param brochVersion = '1.36.0'      // defaults to a concrete pinned version; used when the VM is created or
+// param brochVersion = '2.1.3'     // defaults to a concrete pinned version; used when the VM is created or
 //                                    // recreated. Upgrade a running VM in place (README "Pulling a new Broch image").
 // Private pre-release/beta image — server/username default to GHCR, so set only the token:
 // param brochImage = 'ghcr.io/broch-io/broch-beta'

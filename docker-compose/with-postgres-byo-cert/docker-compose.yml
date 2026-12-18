@@ -14,50 +14,89 @@
 # since we're not using any DNS provider modules.
 
 services:
+  # Owns the network namespace caddy and broch share, and publishes the ports. It runs nothing, so it
+  # never restarts on its own: when caddy or broch crashes, restarts or is recreated, each rejoins it.
+  # After a host reboot, Docker Engine 29 or later waits up to 5 s for netns before it starts them;
+  # earlier engines do not wait and can leave caddy or broch stopped. Caddy reaches broch on
+  # localhost:8080, the loopback peer broch trusts as its proxy with no setting, and broch's port is
+  # reachable from nowhere else. Restart broch or caddy by name; never restart netns on its own, or
+  # the whole stack with `docker compose restart`: caddy and broch would keep the old, unplugged
+  # namespace. `docker compose up -d --force-recreate` puts that, and a missed reboot, right.
+  netns:
+    image: alpine:3.24
+    restart: unless-stopped
+    # A minimal init as PID 1, so a stop ends `sleep` at once instead of after 10 s.
+    init: true
+    command: ["sleep", "infinity"]
+    # It needs no privilege: Docker publishes the ports, and caddy binds them in its own process.
+    user: "65534:65534"
+    cap_drop: [ALL]
+    read_only: true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+
   broch:
     # Default is the public image, pinned to a concrete version (NOT :latest) so a
     # `docker compose pull` never silently rolls the box across an EF-migration boundary.
     # New releases of this template bump this default; override BROCH_VERSION=latest to float.
     # BROCH_IMAGE overrides the repo for a private mirror or a pre-release/beta image
     # (set the registry login in your .env / deploy if it's private).
-    image: ${BROCH_IMAGE:-ghcr.io/broch-io/broch}:${BROCH_VERSION:-1.36.0}
+    image: ${BROCH_IMAGE:-ghcr.io/broch-io/broch}:${BROCH_VERSION:-2.1.3}
     restart: unless-stopped
+    # In netns's network namespace: no ports or network of its own (see netns).
+    network_mode: service:netns
     depends_on:
+      netns:
+        condition: service_started
       postgres:
         condition: service_healthy
     environment:
-      ASPNETCORE_URLS: http://0.0.0.0:8080
+      # Loopback only: caddy shares this network namespace (see netns) and is broch's one client.
+      # Broch trusts a loopback proxy's X-Forwarded-For/-Proto by default, so no trusted-proxy
+      # setting is needed.
+      ASPNETCORE_URLS: http://localhost:8080
       API__WILDCARDHOSTNAME: ${BROCH_WILDCARD_HOSTNAME:?set BROCH_WILDCARD_HOSTNAME in .env}
-      # Public IP broch advertises for auto-DNS (seeded at deploy, admin-overridable). See with-postgres.
+      # Public IP broch advertises for auto-DNS (seeded at deploy, else detected). See with-postgres.
       # Byo-cert has auto-DNS off, so this is inert here, but kept for parity across the compose files.
       API__PUBLICIP: ${BROCH_PUBLIC_IP:-}
-      # Trusted-proxy CIDRs so Caddy's X-Forwarded-For/-Proto are honored (first boot only,
-      # admin-overridable). See with-postgres for the full rationale.
-      API__TRUSTEDPROXYCIDRS: ${BROCH_TRUSTED_PROXY_CIDRS:-172.16.0.0/12}
       BROCH_MASTER_KEY: ${BROCH_MASTER_KEY:?set BROCH_MASTER_KEY in .env, at least 32 bytes (openssl rand -base64 48)}
-      # Identity provider — part of the boot floor. The server starts without
-      # these, but no one can sign in (or finish setup) until they're set; a
-      # license is activated in-app (Admin → License), not here. See .env.example / README.
-      #
-      # Required for every provider:
-      AUTHENTICATION__PROVIDER: ${AUTHENTICATION__PROVIDER:-}
-      AUTHENTICATION__CLIENTID: ${AUTHENTICATION__CLIENTID:-}
-      AUTHENTICATION__CLIENTSECRET: ${AUTHENTICATION__CLIENTSECRET:-}
-      AUTHENTICATION__ADMINROLES: ${AUTHENTICATION__ADMINROLES:-}
-      # Provider-specific — set only what your provider needs:
-      #   Auth0 → DOMAIN + AUDIENCE · Okta → DOMAIN · AzureAd/Entra → TENANTID + INSTANCE · generic OIDC → AUTHORITY
-      AUTHENTICATION__DOMAIN: ${AUTHENTICATION__DOMAIN:-}
-      AUTHENTICATION__TENANTID: ${AUTHENTICATION__TENANTID:-}
-      AUTHENTICATION__INSTANCE: ${AUTHENTICATION__INSTANCE:-}
-      AUTHENTICATION__AUTHORITY: ${AUTHENTICATION__AUTHORITY:-}
-      AUTHENTICATION__AUDIENCE: ${AUTHENTICATION__AUDIENCE:-}
+      # Developer Access (optional; empty BROCH_ACCESS_DOMAIN leaves it off). Broch reads its Access
+      # domain only from here, never from the app.
+      # The certificate for *.<domain> is yours, like the one above: fullchain.pem (the certificate,
+      # then its intermediates) and privkey.pem in ./certs/access/. Broch re-reads them within a
+      # minute of a change, so a renewal needs no restart, and never stores the certificate or key.
+      API__ACCESSDOMAINNAME: ${BROCH_ACCESS_DOMAIN:-}
+      API__ACCESSCERTFILE: ${BROCH_ACCESS_DOMAIN:+/run/broch-access-cert/fullchain.pem}
+      API__ACCESSKEYFILE: ${BROCH_ACCESS_DOMAIN:+/run/broch-access-cert/privkey.pem}
+      # Sign-in is set up in the app. A fresh install starts in sign-in setup: the server writes
+      # a one-time setup token to /app/broch-setup-token (read it with
+      # `docker compose exec broch cat /app/broch-setup-token`), or uses BROCH_SETUP_TOKEN when
+      # .env sets one. A license is activated in-app (Admin → License), not here. See README.
+      BROCH_SETUP_TOKEN: ${BROCH_SETUP_TOKEN:-}
       DATABASE__PROVIDER: PostgreSQL
       ConnectionStrings__BrochConnection: Host=postgres;Database=${POSTGRES_DB:-brochdb};Username=${POSTGRES_USER:-broch};Password=${POSTGRES_PASSWORD}
-    expose:
-      - "8080"
+    # Group 10443 reads the Access key without relying on broch running as root: give privkey.pem
+    # that group and mode 0640 (see the README).
+    group_add:
+      - "10443"
+    volumes:
+      # The Access certificate directory (see above). A directory, not single-file mounts, so a
+      # renewal that replaces the files by renaming is seen too.
+      - ./certs/access:/run/broch-access-cert:ro
+      # File logs, when the log file is turned on in the admin app (off by default): Broch writes
+      # them to /var/log/broch, a new JSON file each day and again at 256 MB, keeping at most 31 files
+      # and none older than 31 days, so about 8 GB. They go in the Compose volume `logs`, which Docker
+      # names `<project>_logs` (under /var/lib/docker/volumes; `<project>` is this directory's name
+      # unless COMPOSE_PROJECT_NAME is set); it keeps them across restarts and recreates. To keep
+      # them in a host directory instead, set BROCH_LOG_VOLUME in .env to its absolute path (the VM
+      # appliances use /var/log/broch on the OS disk). An image without the log file setting ignores it.
+      # SYNC: the same mount in every compose file.
+      - ${BROCH_LOG_VOLUME:-logs}:/var/log/broch
     healthcheck:
-      # bash /dev/tcp probe, not curl: broch images ≤1.23.0 ship no curl/wget
-      # (bash is present in the Debian-based aspnet image).
+      # bash /dev/tcp probe, not curl: the broch image ships no curl or wget
+      # (bash is present in its aspnet base image).
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8080 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
       interval: 30s
       timeout: 10s
@@ -75,7 +114,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-brochdb}
       POSTGRES_USER: ${POSTGRES_USER:-broch}
-      # Required -- postgres:17 rejects an empty password (set it in .env; the VM appliance injects it).
+      # Required -- postgres:17 rejects an empty password (set it in .env).
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -93,13 +132,13 @@ services:
     # mounted cert, so it never reads the hostname.
     image: caddy:2
     restart: unless-stopped
+    # In netns's network namespace: no ports or network of its own (see netns).
+    network_mode: service:netns
     depends_on:
+      netns:
+        condition: service_started
       broch:
         condition: service_healthy
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       # Your cert + key. PEM format — the same files certbot or a commercial
@@ -115,3 +154,4 @@ volumes:
   postgres_data:
   caddy_data:
   caddy_config:
+  logs:

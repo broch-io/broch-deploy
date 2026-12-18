@@ -8,11 +8,19 @@
 #
 # DNS-01 is required because HTTP-01 can't issue wildcard certs. If your
 # DNS isn't on Cloudflare, switch the `tls { dns ... }` block in tls.caddy
-# (imported below). The broch-caddy image already has the Azure DNS, Route 53,
-# Google Cloud DNS and DigitalOcean modules, so no rebuild is needed.
+# (imported below). The broch-caddy image already has the Azure DNS and Route 53
+# modules, so no rebuild is needed.
 
 {
 	email {env.CADDY_ACME_EMAIL}
+
+	# Caddy's admin API can rewrite this whole config. Its default, localhost:2019, is
+	# reachable from broch in the shared network namespace, so it listens on a socket in
+	# Caddy's own config volume instead. To reach it, run these in the caddy container:
+	# `caddy reload --config /etc/caddy/Caddyfile` (`caddy stop` takes the same flag), or
+	# `curl --unix-socket /config/caddy-admin.sock http://localhost/config/`. Caddy logs
+	# "admin endpoint on open interface" for any socket; this one is root-only.
+	admin unix//config/caddy-admin.sock
 
 	# Default issuer: ACME (Let's Encrypt prod) with DNS-01 via Cloudflare.
 	# Applied to every site below unless overridden.
@@ -37,9 +45,11 @@
 
 	# Forward absolutely everything to broch. The server handles its own
 	# routing — REST API, WebSocket tunnel upgrades, healthchecks, etc.
-	reverse_proxy broch:8080 {
+	# Broch shares Caddy's network namespace (the compose netns service), so
+	# it listens on localhost, and Caddy is the loopback proxy it trusts.
+	reverse_proxy localhost:8080 {
 		# Preserve the original Host header so broch sees the public hostname
-		# (apex or tunnel subdomain) rather than the docker service name.
+		# (apex or tunnel subdomain) rather than localhost.
 		header_up Host {host}
 
 		# Ride out brief broch unavailability (container restart / image
@@ -51,3 +61,9 @@
 		lb_try_interval 250ms
 	}
 }
+
+# Developer Access: a *.<BROCH_ACCESS_DOMAIN> site block that only gets its certificate issued
+# (through tls.caddy's DNS-01 credential) and serves nothing. The caddy service writes this file
+# at start, empty when BROCH_ACCESS_DOMAIN is; see docker-compose.yml. Its own block, so its ACME
+# order uses its own _acme-challenge name and never races the one above.
+import /etc/caddy/access.caddy
