@@ -6,14 +6,14 @@ Production-shape Broch on a single VM: server + bundled Postgres + Caddy as a re
 
 ```
                   ┌──────────────────────────────────────────┐
-internet ──────▶  │ caddy (80/443/443udp)                    │
+internet ──────▶  │ caddy (80/443/443udp via netns)          │
                   │   ↳ TLS for broch.example.com (apex)     │
                   │   ↳ TLS for *.broch.example.com (wild)   │
                   │   ↳ ACME DNS-01 via Cloudflare           │
                   └────────────────┬─────────────────────────┘
-                                   │ HTTP
+                                   │ HTTP to localhost:8080 (same namespace)
                   ┌────────────────▼─────────────────────────┐
-                  │ broch (8080, internal only)              │
+                  │ broch (localhost:8080 only)              │
                   └────────────────┬─────────────────────────┘
                                    │
                   ┌────────────────▼─────────────────────────┐
@@ -22,15 +22,15 @@ internet ──────▶  │ caddy (80/443/443udp)                    │
                   └──────────────────────────────────────────┘
 ```
 
-Only Caddy is reachable from outside the host. Broch and Postgres are on a private docker network.
+Only Caddy is reachable from outside the host. Caddy and Broch share one network namespace, owned by the `netns` service, which publishes ports 80 and 443 and runs nothing else. Caddy reaches Broch on `localhost:8080`, Broch listens only there, and Broch trusts the client address Caddy forwards because Caddy connects from loopback, so the template sets no trusted-proxy range. Postgres is on the stack's private Docker network.
 
 ## Prerequisites
 
-- Docker 24+ with the `docker compose` v2 plugin
+- Docker Engine 29 or later (use the latest stable release) with the `docker compose` v2 plugin (an earlier engine may leave Caddy or Broch stopped after a reboot; see **Restarts** under [Lifecycle](#lifecycle))
 - A VM with public IPs (v4 and ideally v6) and ports 80 / 443 open
-- A registered domain on **Cloudflare** (Azure DNS, Route 53, Google Cloud DNS and DigitalOcean work too — see [Using a different DNS provider](#using-a-different-dns-provider))
+- A registered domain on **Cloudflare** (Azure DNS and Route 53 work too — see [Using a different DNS provider](#using-a-different-dns-provider))
 - A Cloudflare API token scoped to that zone with **Zone:Read + DNS:Edit** — create one at <https://dash.cloudflare.com/profile/api-tokens> using the "Edit zone DNS" template
-- An identity provider (Auth0, Entra ID, Okta, or any OIDC) — Broch has no built-in local login, so you configure your IdP at boot. See the [identity-provider guides](https://broch.io/docs/identity-providers/). Auth0 also needs an **API** (its Identifier is `AUTHENTICATION__AUDIENCE`), with the Broch application authorized for **User Access** on the API's **Application Access** tab — an API that requires that grant rejects every sign-in without it.
+- An identity provider (Auth0, Entra ID, Okta, or any OIDC). Broch has no built-in local login; you set up sign-in in the app after the first start (see [Sign-in setup](#sign-in-setup)). See the [identity-provider guides](https://broch.io/docs/identity-providers/). Auth0 also needs an **API** (its Identifier is the audience you enter in the app), with the Broch application authorized for **User Access** on the API's **Application Access** tab — an API that requires that grant rejects every sign-in without it.
 - Optional: a Broch license — activated in-app after first sign-in (Admin → License). Buy at <https://broch.io/pricing>
 
 ## DNS records
@@ -65,18 +65,46 @@ docker compose logs -f caddy
 curl -fsS https://broch.example.com/healthz
 ```
 
+<a id="first-run-sign-in-setup"></a>
+
+## Sign-in setup
+
+Requires Broch 2.1.0 or later.
+
+A fresh install starts in sign-in setup: Broch has no identity provider until you set one up in the app, and it asks for a one-time setup token:
+
+```sh
+# Read the token (valid 60 minutes; a new one is written when it expires)
+docker compose exec broch cat /app/broch-setup-token
+```
+
+Open `https://broch.example.com/setup/identity`, enter the token, enter your identity provider, register the redirect URI the page shows with it, and run the test sign-in as a user who holds one of its admin roles. Broch saves the provider only when that sign-in succeeds, and then setup closes.
+
+- **No file, or the token stopped working:** run `docker compose restart broch`. With no `BROCH_SETUP_TOKEN` in `.env`, a restart always writes a new token while sign-in is not set up.
+- **Your own token instead:** set `BROCH_SETUP_TOKEN` in `.env` (at least 32 bytes, `openssl rand -base64 32`) and `docker compose up -d`. It does not expire and works once per server start; once sign-in is set up, remove it from `.env` and run `docker compose up -d` again (a restart keeps the old environment). Starting sign-in setup again (below) does not re-arm it until the next start.
+- **Once sign-in is set up**, Broch removes the file and arms no new token. To start sign-in setup again (for example, locked out by a broken provider), run `docker compose exec broch dotnet Broch.Api.dll --reset-setup --clear-identity`, then read the new token with the command above. To store a provider from the host without the setup page, pipe its JSON to `docker compose exec -T broch dotnet Broch.Api.dll --set-identity -`; the JSON holds the provider's client secret, so delete any file you kept it in afterwards.
+
 ## What's required in `.env`
 
 | Variable                  | What it is                                                        |
 | ------------------------- | ----------------------------------------------------------------- |
 | `BROCH_MASTER_KEY`        | At-rest encryption root. Server won't start without it — `openssl rand -base64 48`. |
-| `BROCH_WILDCARD_HOSTNAME` | Your real DNS name. It and its wildcard (`*.broch.example.com`) must resolve to this host's public IP (see [DNS records](#dns-records)). |
+| `BROCH_WILDCARD_HOSTNAME` | Your real DNS name: a subdomain such as `broch.example.com`, not your domain `example.com` itself, which Broch refuses at start. It and its wildcard (`*.broch.example.com`) must resolve to this host's public IP (see [DNS records](#dns-records)). |
 | `CADDY_ACME_EMAIL`        | Let's Encrypt account contact. Compose won't start while blank.   |
 | `CLOUDFLARE_API_TOKEN`    | For the default Cloudflare provider: a Zone:Read + DNS:Edit token for the zone hosting your hostname. Another provider uses its own variables instead (see [Using a different DNS provider](#using-a-different-dns-provider)). |
 | `POSTGRES_PASSWORD`       | Strong password for the bundled Postgres. No `;` or `"`, and no leading or trailing space (it goes unquoted into Broch's connection string). |
-| `AUTHENTICATION__*`       | Your identity provider — part of the boot floor. No one can sign in until it's set. |
 
 A Broch license is activated in-app on first sign-in (Admin → License) — there's no env var for it.
+
+## Developer Access (optional)
+
+Developer Access gives each endpoint a name under its own domain, such as `db.access.example.com`, which resolves to `127.200.0.1` on the developer's machine; the `broch` CLI listens there and carries the connection to Broch over the tunnel. To turn it on:
+
+1. Set `BROCH_ACCESS_DOMAIN` in `.env`, for example `access.example.com`. It must differ from `BROCH_WILDCARD_HOSTNAME` and sit neither under it nor above it.
+2. Create the DNS record `*.access.example.com  A  127.200.0.1` yourself. It never points at this host, and Caddy's automatic records don't create it.
+3. `docker compose up -d`. Caddy issues the `*.access.example.com` certificate with the same DNS-01 credential as the main one, so the domain must be in a zone that credential can edit. The `access-cert` service copies the certificate into the `access_cert` volume, readable to broch only (group `10443`), and again after each renewal; Broch rechecks the files while used and never stores them. `docker compose logs access-cert` shows each install.
+
+To use certificates of your own for Share and Access instead, run [`../with-postgres-byo-cert/`](../with-postgres-byo-cert/README.md). Broch does not start with a `BROCH_ACCESS_DOMAIN` that equals `BROCH_WILDCARD_HOSTNAME` or sits under or above it, and its log names the reason (Caddy ignores such a domain). Broch reads the domain only from `.env`, never from the app: to change it, edit it and run `docker compose up -d`.
 
 ## Lifecycle
 
@@ -84,7 +112,8 @@ A Broch license is activated in-app on first sign-in (Admin → License) — the
 # Start
 docker compose up -d
 
-# Refresh the broch-caddy image (it tracks :latest; `up -d` alone keeps the copy you have)
+# Refresh the broch-caddy image (it tracks its release line, broch-caddy:X.Y, which gets
+# weekly security rebuilds while it is the newest line; `up -d` alone keeps the copy you have)
 docker compose pull caddy
 docker compose up -d
 
@@ -99,17 +128,31 @@ docker compose down
 docker compose up -d --force-recreate caddy
 ```
 
+**Restarts:** Caddy and Broch run in the `netns` service's network namespace. A crash or restart of Caddy or Broch needs nothing from you, and nor does a host reboot on Docker Engine 29 or later (it waits a few seconds for `netns` before starting them); restart either by name (`docker compose restart broch`). Don't restart `netns` on its own or run `docker compose restart` for the whole stack: Caddy and Broch would stay in the old namespace, and the site would be down until you run `docker compose up -d --force-recreate`. That command is also the repair if the site is ever down after a reboot.
+
+**Boot unit (optional, recommended):** even Docker Engine 29 waits only about 5 seconds for `netns`, so a slow host can miss that and leave the site down after a reboot. The boot unit [`broch-compose.service`](../broch-compose.service) runs the repair command each time Docker starts. It sits one directory above this one, so if you copied only this directory to the host, copy the unit file too and change the first command's path. The unit runs as root with none of your shell's environment, so it acts on this host's system Docker engine, whatever `DOCKER_HOST` or your `docker context` say, and reads the stack from this directory and `.env` alone. Use it only if the stack runs on that engine and needs no variable exported in your shell: otherwise it can start a second stack with empty volumes. To install it on a host with systemd, from this directory (the last command also re-creates the stack straight away, and waits for that to finish):
+
+```sh
+sudo cp ../broch-compose.service /etc/systemd/system/
+sudo sed -i "s|^WorkingDirectory=.*|WorkingDirectory=$PWD|" /etc/systemd/system/broch-compose.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now broch-compose.service
+```
+
+A start that fails is tried again five times, a minute apart, which can take over half an hour on a slow host, and then the unit fails: `systemctl status broch-compose` shows why, and once that is fixed `sudo systemctl restart broch-compose` puts it right. `sudo systemctl stop broch-compose` ends the retries, so run it first if you take the stack down or run `docker compose` yourself while it is retrying. Without systemd, have your init system run `docker compose up -d --force-recreate` in this directory after Docker starts. The stack starts again at every boot and Docker restart once the unit is enabled, so run `sudo systemctl disable --now broch-compose.service` too if you take it down for good.
+
 ## Upgrading
 
-1. Back up first — Postgres data plus your `.env` (see [Persistence](#persistence)).
+1. Back up first — Postgres data plus your `.env` (see [Persistence](#persistence)). If `.env` has no `BROCH_VERSION` yet, or a floating one (`latest`, `2.1`), the backup asks you to set it to the exact version Broch runs now and names it: do that before you change anything else.
 2. Set an explicit `BROCH_VERSION` in `.env` so the version you run is the version you chose. Upgrades migrate the database forward, so going back to an older version means restoring the backup from step 1, not just changing this line:
 
    ```sh
    BROCH_VERSION=<version>
    ```
 
-3. **Auth0 only:** make sure `.env` sets `AUTHENTICATION__AUDIENCE` to the Identifier of your Auth0 API. Broch 1.34.0 and later refuse to start as Auth0 without it, and they check only after migrating the database, so an upgrade without it leaves you with a migrated database and a server that won't start.
-4. Pull and restart:
+   Caddy stays on the release line `docker-compose.yml` pins (`broch-caddy:X.Y`) until you take a newer release's files from this directory (re-applying your own edits to them); a line stops getting security rebuilds once a newer one is released.
+
+3. Pull and restart:
 
    ```sh
    docker compose pull broch
@@ -122,60 +165,91 @@ Release notes and version-specific steps: <https://broch.io/docs/self-hosting/up
 
 Recovery-critical state is the Postgres data + `BROCH_MASTER_KEY`: the DataProtection keys stored in Postgres are encrypted under your master key, so a restored database is only readable together with the key from your `.env`. Back up:
 
-- **your `.env`** — holds `BROCH_MASTER_KEY` and `POSTGRES_PASSWORD` (and the rest of your configuration)
+- **your `.env`** — holds `BROCH_MASTER_KEY`, `POSTGRES_PASSWORD` and your DNS provider credentials (and the rest of your configuration). Keep Broch's settings there, the master key above all: the backup script below saves the database and `.env` only, and both scripts check `.env`. A setting `docker-compose.yml` does not pass needs an override file or an edit to `docker-compose.yml`. Both are yours to keep: the scripts report an override file in use and never refuse merely because one is in use (the backup's check that Broch runs with `.env`'s key and version still applies), but the backup holds neither, so keep a copy of your override file and of an edited `docker-compose.yml` with it.
 - **the database** — your broch state (users, tunnels, licenses, …), as a `pg_dump`
 - **`with-postgres_caddy_data`** — Caddy's ACME account + issued certs. If you lose this, Let's Encrypt rate-limits new issuance to 5/week per hostname; you don't want to hit that during recovery.
 
-Example backup, run in this directory (the commands use the default `POSTGRES_USER` `broch` and `POSTGRES_DB` `brochdb`; use yours if you changed them):
+Broch's log files, when you turn the log file on in the admin app, go in the `<project>_logs` volume (or the host directory `BROCH_LOG_VOLUME` names, see [`.env.example`](.env.example)), up to about 8 GB. Recovery doesn't need them.
+
+To back up, run [`backup.sh`](backup.sh) in this directory while the stack runs:
 
 ```sh
-cp .env broch-env-$(date +%Y%m%d).backup   # store somewhere safe — it contains secrets
-docker compose exec -T postgres pg_dump -U broch brochdb > broch-db-$(date +%Y%m%d).sql
+sh backup.sh
 ```
 
-Restore, for example to roll back an upgrade:
+It writes a `pg_dump` and a copy of `.env` here, as `broch-db-<date>.sql` and `broch-env-<date>.backup` (`<date>` is the date and time), readable by you only.
 
-```sh
-docker compose stop broch
-docker compose exec -T postgres dropdb -U broch brochdb
-docker compose exec -T postgres createdb -U broch -O broch brochdb
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U broch -d brochdb < broch-db-<date>.sql
-$EDITOR .env                  # set BROCH_VERSION back to the backup's version
-docker compose up -d
-```
+**Treat the two files as a secret.** The copy of `.env` holds `BROCH_MASTER_KEY`, `POSTGRES_PASSWORD`, your DNS provider credentials and any `BROCH_SETUP_TOKEN` you set. Anyone who gets both files can read your whole database, decrypt the sign-in tokens, license and secrets the master key protects, and run a copy of your Broch. The DNS credentials alone let them change your DNS records and obtain certificates for your domain, and the identity provider's client secret lets them act as your Broch application there. The backup is complete so that it can restore on its own, which is why it holds all of this. The script does not encrypt it: encrypt the pair wherever you copy it (for example with `age` or `gpg`), and keep what decrypts it somewhere else.
 
-On a fresh host, put the `.env` backup in place first and start only Postgres (`docker compose up -d --wait postgres`, which returns once it's ready) instead of stopping broch, then run the rest.
+Before it writes anything, the script checks that:
 
-A copy of the volumes (`with-postgres_postgres_data`, `with-postgres_caddy_data`) also works, but only with the stack stopped: a copy of a running Postgres data directory may not restore. The names are `<project>_postgres_data` and `<project>_caddy_data`, where `<project>` is this directory's name, or `COMPOSE_PROJECT_NAME` if your `.env` sets it. Check them with `docker volume ls` first and adjust the commands: given a name that doesn't exist, `docker run -v` creates an empty volume and archives that.
+- no variable exported in your shell changes what `docker compose` resolves here (an exported `COMPOSE_PROJECT_NAME` would dump another project's database): put such a value in `.env` if the stack needs it, otherwise unset it, or run the script under the `env -i` line given for the restore below, ending it in `sh backup.sh`;
+- `.env` names `BROCH_MASTER_KEY` and an exact `BROCH_VERSION` (a release such as `2.1.0`, or `sha-<commit>` for a candidate build), so the restore knows both. If `.env` has none, or a floating one (`latest`, `2.1`), set it to the version Broch runs now (the message names it), not to the one you are about to upgrade to;
+- the running Broch has that key and no other, and runs that version: after editing `.env`, run `docker compose up -d` before backing up, unless the edit was a newer `BROCH_VERSION` (set it back to the version that runs first, or the upgrade happens before the backup). The copy of `.env` must hold what Broch runs with, so this check also fails when an override file gives Broch another key or image.
+
+The Postgres commands take the user and database names from the container's own `POSTGRES_USER` and `POSTGRES_DB`, so they follow your `.env` and any override file: the dump is of the database the running `postgres` container names, as it was last started (run `docker compose up -d` after changing your files). With an override that points Broch at another database (another `POSTGRES_DB` for the `postgres` service only, or a connection string to an external server), that is not Broch's database, and the backup does not hold Broch's data: back that database up yourself. A failed step leaves `.partial` files (delete them), never a dump without its `.env` under the final names.
+
+To restore, for example to roll back an upgrade or to move to a new host, run [`restore.sh`](restore.sh). Broch migrates whatever database it finds when it starts, so it must not start until the import has succeeded: on an empty database it would come up as a new installation, and on a half-imported one it would migrate what is there. The script checks everything before it stops or drops anything, and starts Broch only after the import succeeded:
+
+1. First, before anything else: if the boot unit is installed, run `sudo systemctl disable --now broch-compose.service`. Stopping it is not enough: an enabled unit starts the stack whenever Docker restarts, and during a restore that would start Broch on an empty or half-imported database. On a new host, install the boot unit only once the restore has succeeded; on this host, run `sudo systemctl enable --now broch-compose.service` then.
+2. If a stack in this directory holds data you need, save it now, while its own `.env` is still in place (step 3, and the restore itself, delete its database): run `backup.sh` while that stack runs (it saves the database and `.env`), or copy the volumes as shown below, leaving out the final `docker compose up -d` (that copy saves the volumes and a copy of `.env`: keep both, since this step goes on to replace `.env`). Go on only once that backup has succeeded (for the volume copy, the archive and the copy of `.env` both, with no error printed). Whether or not you saved anything, then stop any stack running here while its own `.env` is still in place: `docker compose down` (without `-v`, which would delete its volumes). Under another `.env` the restore may name another Compose project; a stack left running keeps ports 80 and 443, and the restore's final `docker compose up -d` then fails after the database has been replaced. Then set this directory up (on a new host, as in [Setup](#setup), without starting the stack), put back your own override file and any edit to `docker-compose.yml` (the restore runs with the compose files it finds here, and the backup holds neither; name extra files in `COMPOSE_FILE` in `.env`, since the scripts do not see `-f` options you pass by hand), and copy the `.env` saved with the backup you are restoring to `.env`.
+3. If the stack here was first started with another `.env` (for example a new host where it was started before the restore), remove the Postgres data volume: `docker compose down`, then `docker volume rm <project>_postgres_data`. Postgres sets `POSTGRES_PASSWORD` only when it creates its data volume, so Broch could not sign in to the restored database otherwise. This deletes the database in that volume before the script has checked anything: on a host whose stack has only been started for this restore it is empty, and data you need was saved in step 2.
+4. Set `BROCH_VERSION` in `.env` to the version the backup was taken with (after a failed upgrade, the version before it). The script refuses a version other than the saved `.env`'s.
+5. Run it with the two backup files, where you run the stack. It acts on the Docker engine your shell uses (`DOCKER_HOST` or the current `docker context`):
+
+   ```sh
+   sh restore.sh broch-db-<date>.sql broch-env-<date>.backup
+   ```
+
+It refuses, before it touches anything, when:
+
+- a variable exported in your shell changes what `docker compose` resolves here (an exported `POSTGRES_DB` or `COMPOSE_PROJECT_NAME`, for example). If the stack needs that value, put it in `.env`; otherwise unset it, or run the script with only the variables that choose the engine and this directory, the way it runs its own checks (this works for `backup.sh` too): `env -i PATH="$PATH" HOME="$HOME" PWD="$PWD" DOCKER_HOST="${DOCKER_HOST-}" DOCKER_CONTEXT="${DOCKER_CONTEXT-}" DOCKER_CONFIG="${DOCKER_CONFIG-}" DOCKER_TLS="${DOCKER_TLS-}" DOCKER_TLS_VERIFY="${DOCKER_TLS_VERIFY-}" DOCKER_CERT_PATH="${DOCKER_CERT_PATH-}" SSH_AUTH_SOCK="${SSH_AUTH_SOCK-}" sh restore.sh broch-db-<date>.sql broch-env-<date>.backup`;
+- `docker compose` cannot read the saved `.env` (it names what is missing; you may add such a setting to that file, but never `BROCH_MASTER_KEY`: a saved `.env` without the key is not the one the backup was taken with);
+- the dump is not a file (give the path of the dump itself, not a pipe), is empty or is not a complete `pg_dump`;
+- `awk` on the host cannot run the completeness check the import repeats on the dump (the script needs a POSIX `awk`);
+- `BROCH_MASTER_KEY` in `.env` is empty or differs from the saved `.env`'s;
+- `BROCH_VERSION` in `.env` is not an exact version (`latest`, `2.1`) or differs from the saved `.env`'s, unless that names none or `latest`.
+
+Keep the `.env` saved with the backup together with the dump: the script restores only with it, and only with `.env`'s `BROCH_MASTER_KEY` equal to its key, the key the backup's protected settings were encrypted with.
+
+It reads both `.env` files through `docker compose config`, so an exported value never stands in for either; a Compose too old for `config --environment` stops it before it touches anything. Then it pulls every image the stack runs (a service you build yourself is skipped), stops Broch, waits until Postgres answers, drops and recreates the database, imports the dump in one transaction (`ON_ERROR_STOP`) that is committed only once the whole dump has arrived with `pg_dump`'s closing line among its last lines, as the checks above require, and starts Broch. An import that fails, or is cut short before the whole dump has reached Postgres (Ctrl-C, a dropped SSH session), commits nothing: the new database is left empty, not half-filled, and Broch is not started. So does a dump changed after the checks above (cut short, emptied or extended past that line; on macOS, a `/dev/stdin` the checks have read to its end leaves the import nothing), though by then the old database has been dropped. Broch starts only when Postgres confirms the commit. If the script is cut short after the whole dump reached Postgres, or the connection drops just after the commit, the import may still finish and commit without the script: the script says it could not confirm the commit, or stops without a word, and in both cases Broch is not started. Do not start it yourself: run the script again, which imports again. A dump that ends the transaction itself part-way (its own `COMMIT` or `ROLLBACK`, or the `BEGIN` and `COMMIT` that `pg_dump` writes around large objects, which Broch's database holds none of) is caught the same way: Broch is not started, and what that dump committed stays in the new database until the script runs again.
+
+The database it replaces is the one the `postgres` service's `POSTGRES_DB` names, as your compose files define it, override files included: an override file in use is reported, never refused. If your override points Broch at another database, the restore replaces the `postgres` service's database and Broch starts on its own database, unchanged: restore that database yourself. If your override moves Postgres's data or gives Broch another key, keep it consistent yourself: the restore checks `.env`'s key against the saved `.env`, not what an override gives Broch.
+
+The script always drops and recreates the database before the import. That pair is required whenever Broch has already started against this database once (for example a new host where the stack was started before the restore): the database then holds Broch's empty tables and a plain import fails on the first one. If a step fails after Broch is stopped and before the import has succeeded, Broch stays stopped: fix the error shown above and run the script again. From the drop on, the database it replaced is gone, so the backup you are restoring is then the only copy.
+
+A copy of the volumes (`with-postgres_postgres_data`, `with-postgres_caddy_data`) also works, but only with the stack stopped: a copy of a running Postgres data directory may not restore. The names are `<project>_postgres_data` and `<project>_caddy_data`, where `<project>` is this directory's name, or `COMPOSE_PROJECT_NAME` if your `.env` sets it. Check them with `docker volume ls` first and adjust the commands: given a name that doesn't exist, `docker run -v` creates an empty volume and archives that. The commands also save a copy of `.env` beside the archive, with the same date and time in its name: the copied Postgres data opens only with that `.env`'s `POSTGRES_PASSWORD`, and Broch reads it only with its `BROCH_MASTER_KEY`. Unlike `backup.sh`, the commands do not check that `.env` holds the key and version the stack runs with, so use them only when `.env` has not changed since the stack last started; otherwise use `backup.sh`, which checks it. The copy of `.env` is made only once the archive has succeeded and `gzip -t` has found it complete: if any command prints an error, you have no usable copy (delete what it left). The archive holds the database and Caddy's certificate private keys, so treat the pair as you would `backup.sh`'s files. The archive is streamed out of the container (with no container log, which would otherwise hold a copy of it), so both files are written here, on the machine where you run the commands, whichever Docker engine your shell uses (`DOCKER_HOST` or the current `docker context`), and both are readable by you only.
 
 ```sh
 docker compose down
-docker run --rm \
-  -v with-postgres_postgres_data:/data/postgres \
-  -v with-postgres_caddy_data:/data/caddy \
-  -v "$PWD":/backup \
-  alpine \
-  tar czf /backup/broch-volumes-$(date +%Y%m%d).tar.gz -C /data .
+stamp=$(date +%Y%m%d-%H%M%S)
+(umask 077 &&
+  docker run --rm --log-driver none \
+    -v with-postgres_postgres_data:/data/postgres \
+    -v with-postgres_caddy_data:/data/caddy \
+    alpine tar czf - -C /data . > "broch-volumes-$stamp.tar.gz" &&
+  gzip -t "broch-volumes-$stamp.tar.gz" &&
+  cp .env "broch-volumes-$stamp.env")
 docker compose up -d
 ```
 
 ## Using a different DNS provider
 
-The broch-caddy image has the Cloudflare, Azure DNS, Route 53, Google Cloud DNS and DigitalOcean modules compiled in, and `docker-compose.yml` already passes each one's credentials through to Caddy, so switching is an edit, not a rebuild. To swap from Cloudflare to, say, AWS Route 53:
+The broch-caddy image has the Cloudflare, Azure DNS and Route 53 modules compiled in, and `docker-compose.yml` already passes each one's credentials through to Caddy, so switching is an edit, not a rebuild. To swap from Cloudflare to, say, AWS Route 53:
 
 1. Edit [`tls.caddy`](tls.caddy): replace the active `tls { dns cloudflare … }` block with the provider's block from [`../caddy-tls/`](../caddy-tls/) (here [`route53.caddy`](../caddy-tls/route53.caddy)). `tls.caddy` also carries each one as a commented example.
 2. Set that provider's credentials in `.env` (here `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`; [`.env.example`](.env.example) lists each provider's) and leave the others empty.
 3. `docker compose up -d --force-recreate caddy` — the new container reads both the new `.env` values and `tls.caddy`.
 
-For a provider the image lacks, comment out `image:` and uncomment `build:` under `caddy` in `docker-compose.yml`, add the module to [`Caddy.Dockerfile`](Caddy.Dockerfile), pass its variables through in `caddy.environment:`, then `docker compose up -d --build`.
+Your DNS is somewhere else? Delegate a subdomain (say `broch.example.com`) to a zone at Cloudflare, Azure DNS or Route 53 and use that provider. For a provider the image lacks, comment out `image:` and uncomment `build:` under `caddy` in `docker-compose.yml`, add the module to [`Caddy.Dockerfile`](Caddy.Dockerfile), pass its variables through in `caddy.environment:`, then `docker compose up -d --build`.
 
 ## When to graduate from this example
 
-Move to one of the Terraform modules ([`../../terraform/aws-ecs/`](../../terraform/aws-ecs/), [`../../terraform/azure-container-apps/`](../../terraform/azure-container-apps/), both beta) when you need:
+Move to a VM appliance ([`../../bicep/azure-vm/`](../../bicep/azure-vm/) or [`../../cloudformation/aws-vm/`](../../cloudformation/aws-vm/)) when you need:
 
 - Managed Postgres with automated backups
 - Secrets in a key vault instead of a `.env` file on disk
 
-They don't add availability on their own: Broch still runs as one replica, and the database is single-zone by default.
+The appliances don't add availability on their own: Broch still runs as one replica, and the database is single-zone by default.
 
 This single-VM compose handles real production workloads up to the point where Postgres-on-the-same-VM becomes your bottleneck, which is further out than most self-hosters need to worry about.

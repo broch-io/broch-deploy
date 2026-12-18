@@ -5,11 +5,9 @@ Broch on a single Azure VM, deployed with Bicep. **This is the same template Bro
 The VM runs the canonical [`with-postgres-external` + Caddy compose stack](../../docker-compose/with-postgres-external/) **verbatim** (cloud-init embeds it at deploy time, so the box runs the same bytes as a docker-direct deploy). You choose:
 
 - **Database** — `databaseMode=Existing` (bring your own reachable PostgreSQL 14+ via a connection string), `databaseMode=Managed` (the template provisions a **private** Azure Database for PostgreSQL Flexible Server — VNet-injected, no public endpoint), or `databaseMode=Local` (PostgreSQL runs **on the VM** on a small dedicated data disk — zero DB prerequisites, but **you manage backups**; see [Local database](#local-database)).
-- **TLS** — `certMode=Auto` (Caddy issues + auto-renews the apex + wildcard via ACME DNS-01 on Cloudflare, Azure DNS (the VM's managed identity — **no secret** — or a service principal), Route 53, Google Cloud DNS (experimental) or DigitalOcean; see [TLS](#tls--certificate--dns)) or `certMode=Byo` (supply your own wildcard cert + key).
+- **DNS provider** — Caddy issues and auto-renews the certificates via ACME DNS-01 on Cloudflare, Azure DNS (the VM's managed identity — **no secret** — or a service principal) or Route 53; see [TLS](#tls--certificate--dns). The template does not take a certificate of your own: for that, use the Docker Compose [`with-postgres-byo-cert`](../../docker-compose/with-postgres-byo-cert/) variant.
 
 **Bring your own domain.**
-
-For the click-to-evaluate path with no VM to manage, see the [ACA Bicep](../azure-container-apps/) instead.
 
 ## What this provisions
 
@@ -17,7 +15,7 @@ For the click-to-evaluate path with no VM to manage, see the [ACA Bicep](../azur
                                   ┌─────────────────────────────────────┐
 internet ─ 80/443/443udp ───────▶ │ Azure VM — static public IP, NSG    │
                                   │   caddy  — wildcard TLS, ACME DNS-01 │
-                                  │     ↳ HTTP ─▶ broch (8080, internal) │
+                                  │     ↳ HTTP ─▶ broch (localhost:8080) │
                                   └──────────────────┬──────────────────┘
                                                      │ TCP:5432 (SSL)
                                                      ▼
@@ -33,13 +31,18 @@ internet ─ 80/443/443udp ───────▶ │ Azure VM — static publ
   Azure Serial Console.
 ```
 
+Caddy and broch share the network namespace of a do-nothing `netns` container, so broch listens only on localhost. To restart the whole stack, run `sudo systemctl restart broch`; never `docker compose restart` or a restart of `netns` alone, which leaves Caddy and broch in the old namespace and the site down until `sudo systemctl restart broch`. Restarting `broch` or `caddy` by name is fine.
+
 - An Ubuntu 24.04 VM (default x86 `Standard_B2s`; ARM64 is an opt-in through two params, `vmSize` and `imageSku`, where Ampere capacity exists).
 - A **static** Standard public IP — the address your DNS points at.
+- With `dnsSubzone=Create` only: a public **Azure DNS zone** for the Broch host, which you delegate with NS records, and a *DNS Zone Contributor* grant on that zone for the VM (see [TLS](#tls--certificate--dns)).
 - An NSG: HTTP (80) + HTTPS/HTTP-3 (443 tcp+udp) from the internet. SSH (22) is **closed by default**; set `sshAllowedCidr` to a CIDR for break-glass SSH.
 - A small **dedicated data disk** (`dataDiskSizeGb`, default 4 GiB Standard SSD) attached in **every** database mode. It backs `/var/lib/docker/volumes`, so Caddy's TLS certificate/ACME store survives VM recreation — a recreate re-uses the issued certificate instead of re-requesting it from Let's Encrypt (see [TLS](#tls--certificate--dns)) — and in `databaseMode=Local` it also holds the PostgreSQL data.
-- cloud-init that drops in the canonical compose + Caddyfile + Caddy.Dockerfile, writes the **non-secret** `.env`, **fetches the secrets (master key, DB credential, IdP secret, DNS-01 tokens) from Key Vault at boot** (see [Secrets & break-glass](#secrets--break-glass)), mounts the data disk at `/var/lib/docker/volumes`, installs Docker, and starts the stack via systemd. With `databaseMode=Local` it also runs Postgres on that disk (see [Local database](#local-database)).
+- cloud-init that drops in the canonical compose + Caddyfile + Caddy.Dockerfile, writes the **non-secret** `.env`, **fetches the master key, DB credential, DNS-01 credential and setup token from Key Vault at boot** (a registry token you supply travels in `customData` instead; see [Secrets & break-glass](#secrets--break-glass)), mounts the data disk at `/var/lib/docker/volumes`, installs Docker, and starts the stack via systemd. With `databaseMode=Local` it also runs Postgres on that disk (see [Local database](#local-database)).
 
 Telemetry, logging, and the license are configured **in-app** (Admin → …) after first sign-in — not in the deploy.
+
+**Log files.** When you turn the log file on in the admin app, Broch writes it to `/var/log/broch` on the VM's **OS disk** (`.env` sets `BROCH_LOG_VOLUME=/var/log/broch`), never to the data disk, so logs never take the space of the certificate store or a Local database. Broch starts a new file each day and at 256 MB, and keeps at most 31 files and none older than 31 days: about 8 GB. The log files share the OS disk, the Ubuntu image's default size (30 GB), with the OS, Docker's images and containers and the swapfile. A server that logs more than 256 MB a day starts more than one file a day, so its files cover fewer than 31 days: to keep a longer history, ship logs to a collector (Datadog, OTLP or Application Insights, also set in the app). The directory is on the OS disk, so a VM recreate starts it empty. A VM deployed from an earlier version of this template keeps the compose file and `.env` it got at first boot, because the in-place upgrade (below) changes only `BROCH_VERSION`: it has no log directory until the VM is recreated from this one (a redeploy over the live VM cannot change its first-boot files; see [Recovering an existing installation](#recovering-an-existing-installation), and with `databaseMode=Local` keep the data disk), and log files turned on before that stay inside the container and go with it.
 
 ## Sizing
 
@@ -56,10 +59,11 @@ At **idle** (Local mode), the three containers total **~700 MB** resident — Ca
 
 - Azure CLI logged in (`az login`), Contributor on the target resource group. **Owner or User Access Administrator** is needed only for `dnsProvider=AzureDns` (the template grants the VM identity a DNS role) or `adminObjectId` in no-SSH-key mode (the template grants it read on the break-glass vault) — both create role assignments.
 - A database — **one of**: an existing **PostgreSQL 14+** reachable from the VM with a least-privilege role that owns its own database (`databaseMode=Existing`; see [Database setup](#database-setup)); let the template provision one (`databaseMode=Managed` — you set `postgresAdminPassword`); or run it **on the VM** with nothing to pre-arrange (`databaseMode=Local` — you manage backups; see [Local database](#local-database)).
-- For `certMode=Auto`, DNS for your wildcard hostname on a supported provider — Cloudflare, Azure DNS, Route 53, Google Cloud DNS (experimental) or DigitalOcean — and access to it (see [TLS](#tls--certificate--dns)). An Azure DNS zone must be in this subscription, and `dnsZoneResourceGroup` is required. With the VM's managed identity (`AzureDns`, no secret) the template **grants it *DNS Zone Contributor* on that resource group automatically**, which needs Owner/UAA there; with only Contributor, use a service principal (`AzureDnsServicePrincipal`). For `certMode=Byo`, a wildcard cert + key — no DNS provider needed.
-- An identity provider app (Auth0, Entra ID / Azure AD, Okta, or any OIDC) — Broch has no built-in local login, so the IdP is configured at boot. Register the callback `https://<shareSubdomain>.<dnsZone>/auth/callback`. See the [identity-provider guides](https://broch.io/docs/identity-providers/). Auth0 also needs an **API** (its Identifier is `authAudience`), with the Broch application authorized for **User Access** on the API's **Application Access** tab — an API that requires that grant rejects every sign-in without it.
+- DNS for your wildcard hostname on a supported provider — Cloudflare, Azure DNS or Route 53 — and access to it (see [TLS](#tls--certificate--dns)). An Azure DNS zone must be in this subscription, and `dnsZoneResourceGroup` is required. With the VM's managed identity (`AzureDns`, no secret) the template **grants it *DNS Zone Contributor* on that resource group automatically**, which needs Owner/UAA there; with only Contributor, use a service principal (`AzureDnsServicePrincipal`). The credential's zone must hold the Share host, and also the Access names if you turn [Developer Access](#developer-access-optional) on. Or, with `dnsSubzone=Create`, no zone or credential at all: the deployment creates an Azure DNS zone for the Broch host, and you add four NS records at your domain's DNS provider.
+- An identity provider app (Auth0, Entra ID / Azure AD, Okta, or any OIDC). Broch has no built-in local login; you set up sign-in in the app after the deploy ([Sign-in setup](#sign-in-setup)), and the setup page shows the redirect URI to register. See the [identity-provider guides](https://broch.io/docs/identity-providers/). Auth0 also needs an **API** (its Identifier is the audience you enter in the app), with the Broch application authorized for **User Access** on the API's **Application Access** tab — an API that requires that grant rejects every sign-in without it.
 - **A master key** — **required** (≥32 chars), and you must **save it in your own secret store**: you supply the same value on every (re)deploy. Broch never sees it and cannot recover it, and the copy in the deployment's Key Vault is deleted with the resource group (soft-deleted, then purged after 7 days). On the **Azure Marketplace** wizard, a new installation gets a generated key: the wizard shows it and blocks Create until you paste it back and confirm you saved it. For a direct template deploy (CLI), generate it yourself with `openssl rand -base64 48`. For an existing Broch database it must be that database's key.
-- **A Let's Encrypt contact email** (`acmeEmail`). **Required** in every `certMode` (unused with `certMode=Byo`, but the deploy still needs it) — a blank value fails validation instead of deploying a VM whose Caddy can't start.
+- **A setup token** (`setupToken`) — **required** (≥32 chars) on every deploy. It is the one-time token you enter to set sign-in up in the app. The Azure Marketplace wizard generates it and shows it once; for a direct template deploy, generate it with `openssl rand -hex 32`. Keep it until sign-in is set up (see [Sign-in setup](#sign-in-setup)).
+- **A Let's Encrypt contact email** (`acmeEmail`). **Required** — a blank value fails validation instead of deploying a VM whose Caddy can't start.
 - **No SSH key to prepare** — SSH is closed by default and the VM gets a generated break-glass password (`adminSshPublicKey` is an optional advanced override; the password lands in a Key Vault — see [Secrets & break-glass](#secrets--break-glass)).
 - A Broch license — activated in-app after first sign-in (Admin → License). Buy at [broch.io/pricing](https://broch.io/pricing).
 
@@ -110,9 +114,23 @@ az snapshot create -g <rg> -n broch-data-$(date +%Y%m%d) \
 **Logical dump** — `pg_dump` from the VM (no SSH needed):
 
 ```sh
-az vm run-command invoke -g <rg> -n <vmName> --command-id RunShellScript --scripts \
-  'docker exec broch-postgres-1 pg_dump -U broch brochdb | gzip > /opt/broch/backup-$(date +%F).sql.gz'
+az vm run-command invoke -g <rg> -n <vmName> --command-id RunShellScript --scripts '
+set -eu; umask 077
+cd /opt/broch || { echo "backup: /opt/broch is missing; no backup was written" >&2; exit 1; }
+f=backup-$(date +%F-%H%M%S).sql.gz; p=backup-$$.sql.partial
+clean() { rm -f "$p" "$p.gz"; }; trap clean EXIT
+trap "echo backup: interrupted, no backup was written >&2; exit 1" HUP INT TERM
+[ ! -e "$f" ] || { echo "backup: $f already exists; run it again" >&2; exit 1; }
+docker exec broch-postgres-1 pg_dump -U broch brochdb > "$p" \
+  || { echo "backup: pg_dump failed; no backup was written" >&2; exit 1; }
+tail -n 10 "$p" | grep -q "^-- PostgreSQL database dump complete" \
+  || { echo "backup: pg_dump output is incomplete; no backup was written" >&2; exit 1; }
+{ gzip -n "$p" && ln "$p.gz" "$f"; } \
+  || { echo "backup: compressing or saving the dump failed; no backup was written" >&2; exit 1; }
+echo "backup: wrote /opt/broch/$f"'
 ```
+
+The dump goes to a `.partial` file and becomes `/opt/broch/backup-<date>-<time>.sql.gz` only once `pg_dump` has finished and its output ends with PostgreSQL's completion line, so a failed run writes no backup and leaves your earlier ones as they were. Read the `message` that `az vm run-command invoke` prints, whatever status the command itself reports: a backup was written only when it shows `backup: wrote`, and a `backup:` line under `[stderr]` says why none was. A run cut off without warning (the VM losing power) can leave `backup-<number>.sql.partial` or `.sql.partial.gz` files: delete them. While it runs, the dump needs free space in `/opt/broch` for the uncompressed dump plus its compressed copy. `/opt/broch` is on the VM's OS disk, which a rebuilt VM does not keep, so copy each backup off the VM.
 
 ## Setup
 
@@ -131,41 +149,63 @@ $EDITOR main.bicepparam   # gitignored — non-secret values; pass secrets on th
 # 4. Deploy (secrets via --parameters, never committed)
 # brochMasterKey is REQUIRED — generate with `openssl rand -base64 48`, store it, and pass the
 # SAME value on every (re)deploy. For an existing DB, use that database's key. No SSH key needed.
+# setupToken is REQUIRED too — generate with `openssl rand -hex 32` and keep it until sign-in is set
+# up (see "Sign-in setup").
 az deployment group create \
   --resource-group broch-rg \
   --template-file main.bicep \
   --parameters main.bicepparam \
   --parameters \
       brochMasterKey='<openssl-rand-base64-48>' \
+      setupToken='<openssl-rand-hex-32>' \
       databaseConnectionString='Host=broch.postgres.database.azure.com;Database=brochdb;Username=broch;Password=<pw>;SSL Mode=VerifyFull' \
-      cloudflareApiToken='<token>' \
-      authClientSecret='<secret>'
+      cloudflareApiToken='<token>'
 
 # 5. Read the public IP
 az deployment group show -g broch-rg -n main \
   --query properties.outputs.publicIpAddress.value -o tsv
 ```
 
-> **The master key is yours to keep — save it.** `brochMasterKey` is the at-rest encryption root — Broch, LLC never sees it and cannot recover it. It is **required**: generate it with `openssl rand -base64 48` (the Marketplace wizard generates it for you), store it in your own secret store, and supply the **same** value on every (re)deploy (the template requires ≥32 chars; the server rejects values under 32 bytes at boot). For an **Existing** database it must be that database's key — a different key cannot decrypt its Data Protection keyring (recoverable: users re-auth and the license re-activates, but disruptive). Rotating it invalidates anything DataProtection-wrapped in the database (refresh tokens, persisted license, usage blob).
+> **The master key is yours to keep — save it.** `brochMasterKey` is the at-rest encryption root — Broch, LLC never sees it and cannot recover it. It is **required**: generate it with `openssl rand -base64 48` (the Marketplace wizard generates it for you), store it in your own secret store, and supply the **same** value on every (re)deploy (the template requires ≥32 chars; the server rejects values under 32 bytes at boot). For an **Existing** database it must be that database's key — a different key cannot decrypt what that key protects. Broch then keeps that data, logs an error and starts unconfigured (in sign-in setup, with no active license); start it with the right key and it uses the data again. Fix the key rather than setting Broch up again (see [Correct a wrong master key](#correct-a-wrong-master-key)): under the wrong key, an admin's change to a kept setting (completing sign-in setup, entering, removing or importing a license, entering a logging secret or moving a log destination) replaces the kept value for good. Rotating it leaves everything DataProtection-wrapped in the database (refresh tokens, persisted license, usage blob) unreadable under the new key.
+
+### Correct a wrong master key
+
+This applies to Broch 2.1.0 and later. Suspect a wrong key if you already set sign-in up, Broch asks for a setup token anyway, and its log says a client secret could not be decrypted. Check the log over Run Command (use your resource group and VM name). The command prints the container's state first, then the last matching log line if there is one, both under `[stdout]` in the `message` of its output; a `[stderr]` part always follows, even when it is empty. No matching line counts only after `state: running`: if the output has no `state: running` line, or has `COULD NOT READ THE LOG`, the check did not run (Docker is not answering, or the container is being recreated), so wait a minute and run it again. If it still does not print `state: running` after a few minutes, Broch is not running: restart it over Run Command (`--scripts "systemctl restart broch"`), in the Serial Console or over SSH, and check again. With `state: running` and nothing else before `[stderr]`, this is not your problem:
+
+```sh
+az vm run-command invoke --resource-group <resourceGroup> --name <vmName> --command-id RunShellScript \
+  --scripts 'docker inspect --format "state: {{.State.Status}}" broch-broch-1; if log=$(docker logs broch-broch-1 2>&1); then printf "%s\n" "$log" | grep "client secret could not be decrypted" | tail -n 1 | cut -c1-300; else echo "COULD NOT READ THE LOG"; fi'
+```
+
+While the key is wrong, Broch keeps your saved settings as they are. It does not accept the token in the Key Vault secret `broch-setup-token`, and writes a different one-time token to a file in its container instead. Don't use that token to set sign-in up again: it replaces the sign-in settings you saved, for good. Put the right key back instead. The VM reads the key from Key Vault at its first boot only, so a redeploy over the VM you already have does not change the key it runs with. Either:
+
+- **Delete the VM and redeploy with the right key** (the simpler way). Follow [Recovering an existing installation](#recovering-an-existing-installation): delete the VM, then redeploy with `brochMasterKey` set to the key you saved, the `setupToken` it asks for and `brochVersion` at the version you were running (a newer one migrates the database for good; that section says how to find it). The data disk and the Key Vault survive, the redeploy writes the right key to the vault, and the new VM reads it at its first boot.
+- **Or correct the VM you have**, in this order:
+  1. Correct the VM first. Open the Serial Console (see **VM access** under [Secrets & break-glass](#secrets--break-glass)); it needs the break-glass password, which exists only when the VM was deployed without `adminSshPublicKey`. With an SSH key, connect with SSH instead (open `sshAllowedCidr`), or use the first way. Open `/opt/broch/.env` (`sudo nano /opt/broch/.env`) and replace the key between the single quotes on the `BROCH_MASTER_KEY=` line with the right key. Keep the quotes, and no single quote, line break or trailing backslash may be in the key, which needs at least 32 characters. Then run `sudo systemctl restart broch`, which recreates the container, so Broch is down for a moment. The editor shows the key on screen, and the Serial Console's output can reach the VM's boot diagnostics log, which VM Contributors can read: if that matters, use the first way. Don't type the key on a command line: the shell keeps it in its history.
+  2. Then redeploy with `brochMasterKey` set to the right key, your `setupToken` and every other parameter as before (see [Retrying a failed deployment](#retrying-a-failed-deployment)), so the vault holds the key and a rebuilt VM gets it. Do this second, because every redeploy gives the break-glass password a new value in its vault while this VM keeps its old one. Pass the right key on every later redeploy too.
+
+Once the setup page loads, run the log command again: it must print `state: running` and nothing else before `[stderr]`, and the setup page no longer asks for a token. Broch then uses the saved settings again. Re-enter anything you saved in the app while the key was wrong, and expect users to sign in again.
+
+If the line is still there, first compare the key in `/opt/broch/.env` and in the Key Vault secret `broch-master-key` with the key you saved, and restart again: a mistyped key gives the same line. If they match and someone set sign-in up again while the key was wrong, the sign-in settings Broch now holds were saved under the wrong key, and the right key cannot read them either: use the command below, and set sign-in up once more under the right key.
+
+If the right key is lost for good, the saved sign-in settings cannot be read again. `--reset-setup --clear-identity` discards them so you can set sign-in up again ([Sign-in setup](#sign-in-setup)). It clears only the sign-in settings: a license and log-destination secrets saved under the old key stay unreadable, and the new sign-in settings are saved under the key you run now, so keep that key. `--reset-setup` alone is refused while Broch holds a complete saved sign-in setup, whether or not it can read it.
 
 ## TLS — certificate & DNS
 
-You give the domain as two parts — `dnsZone` (a zone you own, e.g. `example.com`) and `shareSubdomain` (the label that hosts tunnels, default `broch`) — and Broch composes the public host `<shareSubdomain>.<dnsZone>` (e.g. `broch.example.com`), serving that apex and `*.<shareSubdomain>.<dnsZone>`. Capturing them separately means the tunnel host is **always within the zone** by construction. Set `shareSubdomain=''` to serve at the zone apex (`example.com` and `*.example.com`). Broch needs a **wildcard** cert covering both; `certMode` / `dnsProvider` decide how Caddy gets it:
+You give the domain as two parts — `dnsZone` (a zone you own, e.g. `example.com`) and `shareSubdomain` (the label that hosts tunnels, default `broch`) — and Broch composes the public host `<shareSubdomain>.<dnsZone>` (e.g. `broch.example.com`), serving that host and `*.<shareSubdomain>.<dnsZone>`. Capturing them separately means the tunnel host is **always within the zone** by construction. `shareSubdomain` is required: Broch does not start with its host at the zone apex (a registrable domain such as `example.com`), so the template refuses a blank `shareSubdomain`, and a `dnsZone` of one label, at preflight. Broch needs a **wildcard** cert covering both; `dnsProvider` decides how Caddy gets it.
 
-**`certMode=Auto` — Let's Encrypt, auto-renewing.** Caddy issues + renews the apex + wildcard via ACME DNS-01 (the only ACME challenge that issues wildcards), minting the cert against the DNS provider's API *before* any DNS points at the VM — so you validate first, cut DNS over last.
+**Let's Encrypt, auto-renewing.** Caddy issues + renews the apex + wildcard via ACME DNS-01 (the only ACME challenge that issues wildcards), minting the cert against the DNS provider's API *before* any DNS points at the VM — so you validate first, cut DNS over last. (With `dnsSubzone=Create`, below, nothing is issued until your delegation to the created zone resolves.)
 
 All provider modules are compiled into the broch-caddy image, so the choice is pure config:
 
-- `dnsProvider=AzureDns` — Azure DNS via the VM's **managed identity** (no secret). Set `dnsZoneResourceGroup` (required); the template **grants the identity *DNS Zone Contributor* on that resource group automatically** (no manual step). The role assignment needs the deployer to have **Owner / User Access Administrator** on the zone's RG; with only Contributor, use `AzureDnsServicePrincipal` instead. RBAC propagation is eventual — Caddy retries until it lands. The grant is **RG-scoped** (Caddy's Azure module resolves the zone from the hostname, so it can't be zone-scoped) — if that RG holds multiple DNS zones, consider putting the Broch zone in its own resource group so the VM gets contributor on only the one zone.
+- `dnsProvider=AzureDns` — Azure DNS via the VM's **managed identity** (no secret). Set `dnsZoneResourceGroup` (required); the template **grants the identity *DNS Zone Contributor* on that resource group automatically** (no manual step). The role assignment needs the deployer to have **Owner / User Access Administrator** on the zone's RG; with only Contributor, use `AzureDnsServicePrincipal` instead. RBAC propagation is eventual — Caddy retries until it lands. The grant is **RG-scoped** (Caddy's Azure module resolves the zone from the hostname, which may be any ancestor of it, so the template can't name one zone; `dnsSubzone=Create` is the exception, below, where the zone is the host and the grant is zone-scoped) — if that RG holds multiple DNS zones, consider putting the Broch zone in its own resource group so the VM gets contributor on only the one zone.
 - `dnsProvider=AzureDnsServicePrincipal` — Azure DNS via a **service principal** you supply (`azureTenantId` + `azureClientId` + `azureClientSecret`), pre-granted DNS Zone Contributor on the zone. No deploy-time role assignment, so **Contributor is enough to deploy**. Also set `dnsZoneResourceGroup` (required).
 - `dnsProvider=Cloudflare` — set `cloudflareApiToken` (Zone:Read + DNS:Edit).
 - `dnsProvider=Route53` — set `awsAccessKeyId` + `awsSecretAccessKey` (Route 53 list+change rights on the zone).
-- `dnsProvider=GoogleCloudDns` (experimental) — set `gcpProject` + `gcpCredentialsJson` (base64 service-account key, roles/dns.admin). Less exercised than the other providers; validate the certificate path in a non-production deployment before relying on it.
-- `dnsProvider=DigitalOcean` — set `doAuthToken` (DNS write scope).
 
 **The issued certificate survives VM recreation — in every mode.** Caddy's cert/ACME store (the `caddy_data` volume) lives on the dedicated data disk, which is a separate resource that a VM delete + redeploy reattaches. A recreated VM therefore re-uses the already-issued certificate instead of re-requesting it — which matters because Let's Encrypt's production rate limits allow only ~5 duplicate certificates per week; repeated recreates without this persistence would lock TLS issuance out for up to a week.
 
-**`certMode=Byo` — your own cert.** Supply `tlsCertificate` + `tlsCertificateKey` (base64 PEM covering apex + wildcard). No ACME / DNS-01 — but **renewal is yours** (replace the files, then recreate Caddy).
+**Your own certificate.** The template has no way to take one: Caddy is the only source of the VM's certificates. If you must use a certificate from your own CA, or your DNS is on a provider not listed above, run the Docker Compose [`with-postgres-byo-cert`](../../docker-compose/with-postgres-byo-cert/) variant, where you supply and renew the certificate files.
 
 Watch issuance:
 
@@ -178,10 +218,11 @@ az vm run-command invoke -g broch-rg -n <vmName> --command-id RunShellScript \
 **creates and maintains the apex + wildcard A records for you**, pointing them at the VM's public IP
 via the same `dnsProvider` credential Caddy uses for the cert — so a deploy goes straight to sign-in,
 no records to create, and a changed IP self-heals. It manages `<shareSubdomain>` + `*.<shareSubdomain>`
-(or the apex `@` + `*` when `shareSubdomain=''`) inside the **DNS zone that owns the host**. Normally
+inside the **DNS zone that owns the host**. Normally
 that is `dnsZone`; the records are written there and the labels are the host relative to it. On Cloudflare the records are created
 **DNS-only / grey-cloud** (proxying can't carry tunnel traffic). The records live in **your** zone, so
-they **outlive teardown** — delete them by hand if you tear the VM down.
+they **outlive teardown** — delete them by hand if you tear the VM down. (With `dnsSubzone=Create` they
+live in the created zone instead and go with it.)
 
 **Delegated (subdomain) zones — `dnsZoneName`.** Auto-DNS writes into the zone that actually **owns**
 the host. Normally that is `dnsZone`, so leave `dnsZoneName` **empty** (default) — behaviour is
@@ -193,9 +234,55 @@ valid cert can no longer coexist with A-record writes that 404. A `dnsZoneName` 
 nor a parent of it is **rejected** (auto-DNS is skipped and logged; DNS stays manual) rather than
 writing a broken record. The Azure Marketplace wizard fills this from the DNS zone you pick.
 
+**An Azure DNS zone for Broch only — `dnsSubzone=Create`.** When your domain's DNS is somewhere Broch
+should not have a token for (another provider, another subscription, or a zone you don't want the VM to
+write to), let the deployment create a zone for the Broch host alone and delegate it to Azure DNS:
+
+1. Deploy with `dnsSubzone=Create`, `dnsProvider=AzureDns`, `dnsZoneResourceGroup` set to **this
+   deployment's resource group**, a `shareSubdomain` (for example `broch`), `dnsZoneName` empty and
+   `accessSubdomain` empty. The deployment creates a public Azure DNS zone named
+   `<shareSubdomain>.<dnsZone>` (`broch.example.com`) in this resource group and grants the VM's managed
+   identity *DNS Zone Contributor* on **that zone only**. The deployer needs Owner or User Access
+   Administrator on this resource group, as `AzureDns` always does on the zone's.
+2. Read the `subzoneNameServers` output (four name servers) or `subzoneDelegationHint`, which spells
+   out the records.
+3. At the DNS provider for `example.com`, add an **NS** record for `broch.example.com` with each of the
+   four values. Nothing else changes in your zone, and Broch never gets a credential for it.
+
+With `dnsAutoRecords=Auto` (the default) the appliance writes `@` and `*` into the created zone when it
+boots. If that first write runs before the role grant has propagated, it waits for the next 5-minute
+check (or, on older broch-caddy images, for a Caddy restart). `https://broch.example.com` does not load until the delegation resolves, and Caddy retries the
+certificate with a growing wait. So **restart Caddy once the NS records resolve**, which rewrites the
+records and retries the certificate at once: `docker compose restart caddy` in `/opt/broch`, through
+`az vm run-command` as above. Check with the resolvers Caddy uses, `dig @1.1.1.1 NS broch.example.com`
+(and `@8.8.8.8`), which should show the four values. If issuance still fails, those resolvers may hold the
+parent zone's earlier "no such name" answer: wait up to its negative-cache time (often up to an hour) and
+restart Caddy again.
+
+- **Remove the NS records before the zone goes.** Deleting the resource group deletes the zone. NS
+  records at your parent zone that point at a deleted Azure DNS zone are a **dangling delegation**:
+  someone else can create a zone of that name on the same name servers and serve `broch.example.com`,
+  certificate included. So remove them first. A new deployment's zone gets **different** name servers.
+- **With `dnsAutoRecords=Manual`**, create your A records (`@` and `*`) in the created zone (the
+  `dnsHint` output says so), not at the parent: the delegation hides any record for the host there.
+- **Choose it on the first deployment.** Switching `dnsSubzone` changes the VM's boot configuration
+  (`customData`), so a redeploy over the running VM is normally refused at the VM (`PropertyChangeNotAllowed`),
+  though from `Existing` it may already have created the zone. To switch, delete the VM and redeploy, as
+  in [Recovering an existing installation](#recovering-an-existing-installation), then add (or remove)
+  the NS records. Switching from `Existing`, also remove the old resource-group *DNS Zone Contributor*
+  assignment on your zone's resource group, which a redeploy leaves in place. Switching back to
+  `Existing`, remove the NS records first, then delete the created zone (its zone-scoped assignment goes
+  with it), which a redeploy also leaves in place.
+- **After a VM recreate**, the old VM's zone-scoped assignment remains, for a principal that no longer
+  exists ("Identity not found" in the portal). It grants nothing; remove it if you like.
+- **Developer Access is refused** with `dnsSubzone=Create`: the Access domain
+  (`<accessSubdomain>.<dnsZone>`) sits beside the Broch host, outside the created zone, so the one DNS
+  credential could not issue its certificate. Use `dnsSubzone=Existing` with a zone that holds both names.
+- `dnsSubzone=Existing` (the default) is the behaviour without this option: no zone is created.
+
 Set **`dnsAutoRecords=Manual`** when something sits **in front of** the VM (a load balancer, reverse
 proxy, or corporate NAT/egress) — its IP, not the VM's, is what clients must resolve — or when you
-manage DNS out-of-band. `certMode=Byo` forces Manual (no DNS credential). In Manual mode, point DNS at
+manage DNS out-of-band. In Manual mode, point DNS at
 the public IP yourself, **DNS-only / grey-cloud**:
 
 ```text
@@ -203,47 +290,83 @@ A   broch.example.com    → <public-ip>
 A   *.broch.example.com  → <public-ip>
 ```
 
-Sign in at `https://<shareSubdomain>.<dnsZone>` (e.g. `https://broch.example.com`) — the first user holding an `AUTHENTICATION__ADMINROLES` role becomes admin.
+Once the stack is up, set up sign-in, as below.
+
+<a id="first-run-sign-in-setup"></a>
+
+## Sign-in setup
+
+A fresh install starts in sign-in setup (Broch 2.1.0 and later): Broch has no identity provider until you set one up in the app, and it asks for the one-time setup token you supplied as `setupToken`. It is required on every deploy, like `brochMasterKey`: the Azure Marketplace form generates it and shows it once, and for a direct deploy you generate it yourself (`openssl rand -hex 32`, at least 32 characters) and save it. The deployment stores it in the app Key Vault as `broch-setup-token`, and the VM reads it at first boot as `BROCH_SETUP_TOKEN`, like the master key. You never have to read a token back from the VM.
+
+Open the `setupUrl` output (`https://<shareSubdomain>.<dnsZone>/setup/identity`), enter the token, enter your identity provider, register the redirect URI the page shows with it, and run the test sign-in as a user who holds one of its admin roles. Broch saves the provider only when that sign-in succeeds, and setup then closes.
+
+> **Already set sign-in up, and Broch asks for a setup token again?** The master key is probably wrong. Don't set sign-in up again: see [Correct a wrong master key](#correct-a-wrong-master-key).
+
+- The token does not expire, and works once per server start: if a setup session ends without saving a provider, restart Broch (`az vm run-command invoke --resource-group $RG --name $VM --command-id RunShellScript --scripts "docker restart broch-broch-1"`) to use it again.
+- Keep it as private as the master key, and once sign-in works, take it off the VM, so a later restart into first-run setup cannot re-arm it: remove the `BROCH_SETUP_TOKEN` line from `/opt/broch/.env` and restart the stack (`--scripts "sed -i '/^BROCH_SETUP_TOKEN=/d' /opt/broch/.env && systemctl restart broch"`). To replace the token on a running VM, edit that line instead (at least 32 characters) and restart the stack the same way: the VM reads the vault secret at first boot only, so changing it in Key Vault does not reach a running VM.
+- Lost the token before setup? Read the copy in the app Key Vault: add the access policy under [Secrets & break-glass](#secrets--break-glass) (each deploy resets it), then `az keyvault secret show --vault-name <keyVaultName> --name broch-setup-token --query value --output tsv`. That is the token your last deploy supplied; if the VM's `.env` line was changed since, the VM uses that value instead.
+- The vault keeps `broch-setup-token` after setup, and every deploy, a recreate included (see [Recovering an existing installation](#recovering-an-existing-installation)), writes the token you supply there and the new VM reads it into `.env`. Broch ignores it while an identity provider is saved. If a provider is saved but Broch cannot read it because the master key is wrong, Broch does not accept this token either, and writes a one-time token to a file instead: [correct the key](#correct-a-wrong-master-key). So the token matters only if the installation returns to sign-in setup; take it off the VM again after a recreate. Once sign-in works, a retry or recreate can take a fresh `openssl rand -hex 32` value: keep the token only if you may need to run sign-in setup again. Leave the vault secret in place: every deploy writes it, so a deploy fails while it is soft-deleted. To recover it, add the access policy with `--secret-permissions get list set recover` (after the failed deploy, which resets the policies), run `az keyvault secret recover --vault-name <keyVaultName> --name broch-setup-token`, then deploy again.
+- To start sign-in setup again (for example, locked out by a broken provider), run `docker exec broch-broch-1 dotnet Broch.Api.dll --reset-setup --clear-identity` over Run Command. With the `BROCH_SETUP_TOKEN` line still in `.env`, the reset does not re-arm that token: restart the stack (`--scripts "systemctl restart broch"`), then use it again; with the line removed, Broch writes a one-time token, valid 60 minutes, to `/app/broch-setup-token` in its container, and its log names the file and the command that reads it.
+
+## Developer Access (optional)
+
+Developer Access names endpoints under its own domain, which resolves to `127.200.0.1` on each developer's machine, where the `broch` CLI listens. Set `accessSubdomain`, for example `access`, and the Access domain is `access.<dnsZone>`:
+
+- It must differ from `shareSubdomain` and sit neither under nor above it, and `<accessSubdomain>.<dnsZone>` must be a DNS name (letters, digits and hyphens in each label, so no `_` in `dnsZone`); the template refuses these at preflight.
+- Create `*.access.<dnsZone>  A  127.200.0.1` yourself (the `accessDnsHint` output repeats it). The appliance's automatic records never create it, since it does not point at the VM.
+- Caddy issues the `*.access.<dnsZone>` certificate with the same `dnsProvider` credential and renews it; the `access-cert` container copies it to Broch after each renewal.
+- That credential must control a zone that contains the Access names, not only a delegated Share zone. If `dnsZoneName` does not contain the Access domain, the template refuses the deployment at preflight; base and ancestor zones are accepted case-insensitively. Use a zone that holds both names, or, if your Access names must stay out of that zone, run the Docker Compose [`with-postgres-byo-cert`](../../docker-compose/with-postgres-byo-cert/) variant with your own Access certificate. This also applies when moving Access on a running VM.
+
+Broch never stores the Access certificate or its key. It reads the Access domain only from the deployment (`BROCH_ACCESS_DOMAIN` in `/opt/broch/.env`), never from the app.
+
+`accessSubdomain` is part of the VM's boot configuration, which a redeploy cannot change on a running VM. To turn Access on (or move it) on a running VM, first create the new `*.<domain>  A  127.200.0.1` record, then set the domain in `/opt/broch/.env` and restart the stack; Caddy then issues the certificate for it:
+
+```sh
+az vm run-command invoke --resource-group $RG --name $VM --command-id RunShellScript --scripts \
+  "sed -i '/^BROCH_ACCESS_DOMAIN=/d' /opt/broch/.env && echo \"BROCH_ACCESS_DOMAIN='access.example.com'\" >> /opt/broch/.env && systemctl restart broch"
+```
+
+Then check the certificate's health in Configuration → Access before moving endpoints. Broch does not start with an Access domain it refuses (for example one equal to, under or above the Share host, of one label, or ending in a numeric label), and Share stops with it: if it does not come back, read `docker logs broch-broch-1` over Run Command, correct the line and restart. A recreate builds a new VM whose `.env` comes from the deployment, so pass the new `accessSubdomain` on the next recreate; only a redeploy over the existing VM must keep it unchanged.
 
 ## Secrets & break-glass
 
-**Key Vault (app secrets).** The deployment **always** creates a Key Vault (**access-policy mode**, name in the `keyVaultName` output) holding the deploy-time **app** secrets, which the VM's **user-assigned managed identity** reads at boot (a `get`-only access policy) and writes into `/opt/broch/.env` — so the secret **values never enter the VM's `customData`** (which a subscription Reader can decode):
+**Key Vault (app secrets).** The deployment **always** creates a Key Vault (**access-policy mode**, name in the `keyVaultName` output) holding the deploy-time **app** secrets, which the VM's **user-assigned managed identity** reads at boot (a `get`-only access policy) and writes into `/opt/broch/.env` — so these secret **values never enter the VM's `customData`** (which a subscription Reader can decode; the secrets that do are listed under "Still in `customData`" below):
 
 - `broch-master-key` — the at-rest encryption root (customer-supplied: generated by you or by the Marketplace wizard in your browser, never by the template). It is still born in your tenant and never transits Broch — Key Vault is just where the VM reads it from at boot.
 - `db-connection-string` (Existing/Managed) **or** `postgres-password` (Local) — the database credential
-- `auth-client-secret` — the IdP client secret (when set)
-- `cloudflare-api-token` / `azure-dns-client-secret` / `aws-access-key-id` / `aws-secret-access-key` / `do-auth-token` — Caddy's DNS-01 credential (only the one your provider needs)
+- `broch-setup-token` — the one-time setup token (`setupToken`; see [Sign-in setup](#sign-in-setup))
+- `cloudflare-api-token` / `azure-dns-client-secret` / `aws-access-key-id` / `aws-secret-access-key` — Caddy's DNS-01 credential (only the one your provider needs)
 
 The deployment writes these via the control plane and grants the VM identity read via a vault **access policy** — both covered by **Contributor** on the resource group, so the **whole secrets path deploys as a plain Contributor** (no Owner / User Access Administrator). The one exception is `dnsProvider=AzureDns` managed-identity mode, which still creates a DNS-Zone-Contributor *role assignment* (needs Owner/UAA on the zone RG); every other path is Contributor-only. Access policies also take effect immediately — no AAD-RBAC replication lag — so the boot-fetch isn't racing grant propagation (its retry loop stays as belt-and-suspenders). To read the secrets yourself, add an access policy for your principal on this vault (`az keyvault set-policy -n <keyVaultName> --upn <you> --secret-permissions get list set`, where `set` lets you rotate them as below; each redeploy resets the vault's access policies). Azure RBAC roles such as *Key Vault Secrets User* have no effect on an access-policy vault.
 
 > **Tradeoff of access-policy mode:** adding access policies is itself a Contributor-level action, so anyone with **Contributor on this resource group** can grant themselves secret-read and read the app secrets. This is **not a new exposure** — a Contributor already has VM-level access (`az vm run-command` → `cat /opt/broch/.env`), so the vault is not a boundary against RG Contributors either way. The win over `customData` is against a subscription **Reader** (who could base64-decode `customData` but cannot read the vault), plus the break-glass password staying in the RBAC vault below that a Contributor **cannot** self-grant. Restrict resource-group Contributor membership accordingly.
 
-**Break-glass password — a SECOND, isolated vault.** When no SSH key is supplied, the generated `vm-admin-password` is stored in its **own** Key Vault (name in the `breakGlassKeyVaultName` output, `<vmName>-bg-<id>`) that the **VM identity has no access to** — so a compromise of broch can't use the VM identity to read the host break-glass password. Set `adminObjectId` at deploy time and the template grants *you* *Key Vault Secrets User* on that vault, which holds **only that one secret** (or grant yourself that role on the vault manually). **Upgrading an earlier deployment:** this version uses **distinct** vault names — the app-secrets vault is `<vmName>-app-<id>` (`keyVaultName` output, access-policy mode) and the break-glass password moves to `<vmName>-bg-<id>` (`breakGlassKeyVaultName`, RBAC). The earlier template's single `<vmName>-kv-<hash>` vault (which held `vm-admin-password` in RBAC mode) is **left orphaned on purpose**: re-using that exact name would force an RBAC→access-policy permission-model flip on the existing vault, which needs Owner/UAA — so the app vault takes a fresh name to stay **Contributor-deployable**. Update any runbook that read `vm-admin-password` via `keyVaultName`, and delete the orphaned `<vmName>-kv-<hash>` vault by hand once the new deploy is confirmed healthy. (Deployed **with** an SSH key originally? The old template created no vault, so nothing is orphaned — you simply get the two new vaults.)
+**Break-glass password — a SECOND, isolated vault.** When no SSH key is supplied, the generated `vm-admin-password` is stored in its **own** Key Vault (name in the `breakGlassKeyVaultName` output, `<vmName>-bg-<id>`) that the **VM identity has no access to** — so a compromise of broch can't use the VM identity to read the host break-glass password. Set `adminObjectId` at deploy time and the template grants *you* *Key Vault Secrets User* on that vault, which holds **only that one secret** (or grant yourself that role on the vault manually).
 
 > ⚠️ **The break-glass password rotates on every redeploy.** `vmPasswordSeed` defaults to a fresh value each `az deployment group create`, so the `vm-admin-password` secret is overwritten on every deployment run, a retry included. Any out-of-band copy of the old password stops working; re-read it from the break-glass vault after each deploy. To keep a stable password across redeploys, pass an explicit `vmPasswordSeed` (and store it yourself). Note the vault copy tracks the **latest deployment**, while an existing VM keeps its original password (Azure ignores `adminPassword` changes on a re-PUT) — after a retry over a live VM, reset with `az vm user update` if Serial Console is ever needed.
 
 **VM access.** Inbound SSH is closed by default. The box is managed via `az vm run-command` (Azure RBAC — no SSH) and **Azure Serial Console** (sign in as `broch` with the `vm-admin-password` from the break-glass vault above). Supply `adminSshPublicKey` only if you specifically want key-based SSH (then also open `sshAllowedCidr`).
 
-**Runtime config.** `/opt/broch/.env` (mode `0600`) holds the config the compose reads. cloud-init writes the **non-secret** keys (hostname, provider names, IdP client id, etc.) from the deploy parameters; at boot the VM's identity **fetches the secrets from Key Vault and appends them** to the same file:
+**Runtime config.** `/opt/broch/.env` (mode `0600`) holds the config the compose reads. cloud-init writes the **non-secret** keys (hostname, DNS provider settings, etc.) from the deploy parameters; at boot the VM's identity **fetches the secrets from Key Vault and appends them** to the same file:
 
 - `BROCH_MASTER_KEY` → broch's at-rest encryption root
 - `BROCH_DB_CONNECTION_STRING` → `ConnectionStrings__BrochConnection` (mapped in compose)
-- `AUTHENTICATION__CLIENTSECRET` → the IdP client secret
+- `BROCH_SETUP_TOKEN` → the one-time setup token
 - `CLOUDFLARE_API_TOKEN` → Caddy's DNS-01 credential (Cloudflare mode)
-- `AZURE_DNS_SUBSCRIPTION_ID` / `AZURE_DNS_RESOURCE_GROUP` / `AZURE_DNS_TENANT_ID` / `AZURE_DNS_CLIENT_ID` → Caddy's DNS-01 config for **Azure DNS** (cert issuance only — *not* the `AUTHENTICATION__*` IdP sign-in config; managed-identity mode uses only subscription + resource group; service-principal mode adds `AZURE_DNS_CLIENT_SECRET`, fetched from Key Vault)
+- `AZURE_DNS_SUBSCRIPTION_ID` / `AZURE_DNS_RESOURCE_GROUP` / `AZURE_DNS_TENANT_ID` / `AZURE_DNS_CLIENT_ID` → Caddy's DNS-01 config for **Azure DNS** (cert issuance only — *not* sign-in, which is set up in the app; managed-identity mode uses only subscription + resource group; service-principal mode adds `AZURE_DNS_CLIENT_SECRET`, fetched from Key Vault)
 
-Rotate a secret by editing `/opt/broch/.env` and running `docker compose up -d` (a **recreate** — `env_file` is only read at container create time, so a plain `docker restart` silently keeps the old values). Then update the stored copy, so a rebuilt VM's boot-fetch gets it: set it in **Key Vault** (with the access policy above) and pass the same value on your next redeploy, which writes what you enter (`brochMasterKey` always). The database passwords are the exception, because Postgres keeps the password it has: for `Local`, change it in Postgres first (`sudo docker compose exec postgres psql -U broch -d brochdb -c "ALTER ROLE broch PASSWORD '<new-password>'"` in `/opt/broch`), then `POSTGRES_PASSWORD` in `.env`, then pass it as `localDbAdminPassword` on every redeploy (left blank, a redeploy writes the derived default); for `Managed`, redeploy with the new `postgresAdminPassword` first, then update `BROCH_DB_CONNECTION_STRING` in `.env`.
+Rotate a secret by editing `/opt/broch/.env` and running `docker compose up -d` (a **recreate** — `env_file` is only read at container create time, so a plain `docker restart` silently keeps the old values). Then update the stored copy, so a rebuilt VM's boot-fetch gets it: set it in **Key Vault** (with the access policy above) and pass the same value on your next redeploy, which writes what you enter (`brochMasterKey` and `setupToken` always). The database passwords are the exception, because Postgres keeps the password it has: for `Local`, change it in Postgres first (`sudo docker compose exec postgres psql -U broch -d brochdb -c "ALTER ROLE broch PASSWORD '<new-password>'"` in `/opt/broch`), then `POSTGRES_PASSWORD` in `.env`, then pass it as `localDbAdminPassword` on every redeploy (left blank, a redeploy writes the derived default); for `Managed`, redeploy with the new `postgresAdminPassword` first, then update `BROCH_DB_CONNECTION_STRING` in `.env`.
 
-> **If the first-boot secret fetch fails** (e.g. the VM's managed-identity token isn't yet mintable via IMDS within the ~10-minute retry window, or the vault is unreachable — the app vault's access policy is immediate, so it is not a grant-propagation race), cloud-init aborts before enabling `broch.service`, so broch won't start — and because the fetch runs only on first boot, a plain reboot won't fix it. **Recover by deleting the VM and redeploying** (see [Recovering an existing installation](#recovering-an-existing-installation)): the data disk and the Key Vault secrets survive, and the new VM's first boot runs the fetch again. Re-enter the master key and the inputs the vault doesn't hold, as that section lists. A redeploy over the existing VM doesn't help: it can't change the VM's boot configuration (`customData`), so it leaves the broken VM as it is.
+> **If the first-boot secret fetch fails** (e.g. the VM's managed-identity token isn't yet mintable via IMDS within the ~10-minute retry window, or the vault is unreachable — the app vault's access policy is immediate, so it is not a grant-propagation race), cloud-init aborts before enabling `broch.service`, so broch won't start — and because the fetch runs only on first boot, a plain reboot won't fix it. **Recover by deleting the VM and redeploying** (see [Recovering an existing installation](#recovering-an-existing-installation)): the data disk and the Key Vault secrets survive, and the new VM's first boot runs the fetch again. Re-enter the master key, the setup token and the inputs the vault doesn't hold, as that section lists. A redeploy over the existing VM doesn't help: it can't change the VM's boot configuration (`customData`), so it leaves the broken VM as it is.
 >
-> **Still in `customData`:** the non-secret config, and — for now — the BYO TLS cert + key (`certMode=Byo`), the GCP service-account JSON (GoogleCloudDns), and the private-registry token (`registryPassword`; this one is also substituted into a runcmd, so it additionally appears in the VM's boot-diagnostics serial log, readable by VM Contributor — only relevant for private pre-release/beta image pulls, since it's empty for the public image). Moving those file/registry secrets to Key Vault too is a follow-up; the high-value secrets (master key, DB credential, IdP secret, DNS-01 tokens) are already Key Vault-only and absent from `customData`.
+> **Still in `customData`:** the non-secret config, and — for now — the private-registry token (`registryPassword`; it is also substituted into a runcmd, so it additionally appears in the VM's boot-diagnostics serial log, readable by VM Contributor — only relevant for private pre-release/beta image pulls, since it's empty for the public image). Moving it to Key Vault too is a follow-up; the master key, setup token, DB credential and the DNS-01 credentials (Cloudflare, Route 53, Azure service principal) are already Key Vault-only and absent from `customData`. No certificate or private key is in `customData` either: Caddy issues them on the VM, and they stay on its data disk.
 
 ## Retrying a failed deployment
 
 A deployment that fails partway (quota, capacity, a permissions error on the DNS role assignment) leaves the already-created resources in the resource group. **Do not start over in a new resource group.** Fix the cause (e.g. request the quota increase the error links), then retry the **same deployment into the same resource group**:
 
-- **Portal — Azure's Redeploy button on the failed deployment (the intended path).** The form comes back with every **non-secret** parameter prefilled from the failed attempt. **Re-enter the master key** — plus `localDbAdminPassword` if you set one, and the customData-delivered inputs below if you used them. Every other vault-backed secret may be left blank: blank never overwrites, the boot-fetch list derives from your selections, and the values the failed attempt stored in the Key Vault are reused (the Managed admin password included — the pg module reads it back via `getSecret()`). `brochMasterKey` is ARM-required, so an accidental empty submission is rejected at validation, before anything deploys.
-- **CLI** — the same `az deployment group create`, re-supplying `brochMasterKey` and the same exceptions.
+- **Portal — Azure's Redeploy button on the failed deployment (the intended path).** The form comes back with every **non-secret** parameter prefilled from the failed attempt. **Re-enter the master key and the setup token** — plus `localDbAdminPassword` if you set one, and the registry token below if you used it. Every other vault-backed secret may be left blank: blank never overwrites, the boot-fetch list derives from your selections, and the values the failed attempt stored in the Key Vault are reused (the Managed admin password included — the pg module reads it back via `getSecret()`). `brochMasterKey` and `setupToken` are ARM-required, so an accidental empty submission is rejected at validation, before anything deploys.
+- **CLI** — the same `az deployment group create`, re-supplying `brochMasterKey`, `setupToken` and the same exceptions.
 - If the attempt being retried was a **recovery deployment** (`softDeletedVaultNames` populated — see [Key Vault soft-delete under Teardown](#teardown)), the prefilled names are safe to leave as-is: the recover pre-pass is a no-op over the now-live vaults.
 
 **`SkuNotAvailable` on the Postgres server (`databaseMode=Managed`).** Some subscriptions and regions refuse the default burstable `Standard_B1ms` mid-deployment ("Specified SKU is not supported in this region"). `az postgres flexible-server list-skus -l <region>` lists the region's catalog but not subscription-level restrictions, so only a deployment confirms a SKU. Two routes:
@@ -251,16 +374,15 @@ A deployment that fails partway (quota, capacity, a permissions error on the DNS
 - **Same region:** retry into the **same resource group** with a different `postgresSkuName` (`Standard_D2ds_v5` is general purpose and costs more). It is the one non-secret value you may change on a retry, because it is not part of the VM's `customData`. The rules below still apply, including re-entering the master key.
 - **Another region:** treat it as a fresh first deployment. Delete the failed resource group (see [Key Vault soft-delete under Teardown](#teardown)) and deploy again in the new region. No data exists yet, so the master key can be a new one.
 
-Every resource re-PUTs idempotently, including the VM: the boot-fetch list baked into its `customData` derives from the **selections** (database mode, cert mode, DNS provider, auth provider), not from which params were supplied, so a retry produces byte-identical `customData` no matter which vault-backed secret fields were filled (the customData-delivered inputs below are the exception) — which matters because Azure **rejects** a `customData` change on an existing VM (`PropertyChangeNotAllowed`).
+Every resource re-PUTs idempotently, including the VM: the boot-fetch list baked into its `customData` derives from the **selections** (database mode, DNS provider), not from which params were supplied, so a retry produces byte-identical `customData` no matter which vault-backed secret fields were filled (the registry token below is the exception) — which matters because Azure **rejects** a `customData` change on an existing VM (`PropertyChangeNotAllowed`).
 
 Rules of the retry:
 
 - **Same non-secret selections** (region, modes, provider, names) as the failed attempt — the retry resumes that deployment; it is not a chance to change shape. The prefilled form gives you this for free.
-- **The master key must be the SAME value** as the failed attempt (stored-key contract). Supplying a value in any other secret field **overwrites** the stored one — that is how you deliberately rotate a secret on a retry.
+- **The master key must be the SAME value** as the failed attempt (stored-key contract). The setup token is required too: enter the one you saved, since a VM the failed attempt already booted keeps the token it read (a different value still lands in the vault, and a later recreated VM reads that one). Supplying a value in any other secret field **overwrites** the stored one — that is how you deliberately rotate a secret on a retry.
 - The blank-reuse contract holds only for secrets the failed attempt actually **stored**. If the failure hit the Key Vault itself (nothing stored), re-enter the values; a blank whose secret was never stored fails **closed** — the boot-fetch halts on the missing vault secret and `broch.service` is never enabled (a Managed retry fails even earlier and louder: `getSecret` on the missing admin password is an ARM deployment error). Recover a VM bricked this way by deleting it and redeploying with the missing value.
 - `localDbAdminPassword` is not reused either: left blank, the derived default replaces the stored Local password. Re-enter it if you set one.
-- The customData-delivered inputs are the exception to blank-reuse: **the BYO cert + key, the GCP service-account JSON and the registry token** (`tlsCertificate`/`tlsCertificateKey`, `gcpCredentialsJson`, `registryPassword`) are not in the vault. Re-enter each one you used, unchanged, on every retry. Over an existing VM, a blank or different value changes its `customData`, so Azure rejects the VM update (`PropertyChangeNotAllowed`); if the failure predated the VM, a blank one leaves the box without it (no certificate to serve or issue, or no private image to pull).
-- Corollary: `authProvider` set with **no client secret** (secretless/public-client OIDC) fails closed at the boot-fetch — unsupported via this template.
+- The registry token (`registryPassword`) is the exception to blank-reuse: it is in `customData`, not the vault. Re-enter it unchanged on every retry if you used it, and keep `accessSubdomain` unchanged too. Over an existing VM, a blank or different value changes its `customData`, so Azure rejects the VM update (`PropertyChangeNotAllowed`); if the failure predated the VM, a blank token leaves the box with no private image to pull.
 - The break-glass `vm-admin-password` rotates on every run (see the warning above); on a retry over an existing VM the vault copy diverges from the VM's real password — reset with `az vm user update -g <rg> -n <vmName> -u broch -p <new>` if Serial Console is ever needed there.
 
 The Azure Marketplace wizard is deliberately **first-deployments-only** (conditional required/visible fields, which the raw form cannot do); the Redeploy button is the one retry surface.
@@ -273,8 +395,8 @@ Recovering a broken or dead box (VM corrupted, region incident, accidental delet
 
 The recovery path brings back the version that deployment used:
 
-- **Azure portal** — resource group → **Deployments** → select the prior successful deployment → **Redeploy**. Every non-secret parameter — `brochVersion` included — comes back prefilled, and every secret field comes back blank. Re-enter the master key (same value), `localDbAdminPassword` if you set one, and each input that lives only in the VM's `customData`, not the Key Vault: the BYO certificate + key (`tlsCertificate`, `tlsCertificateKey`), the GCP service-account JSON (`gcpCredentialsJson`) and the registry token (`registryPassword`), if you used them. Other secrets left blank keep their Key Vault values (see [Retrying a failed deployment](#retrying-a-failed-deployment)).
-- **CLI** — re-run `az deployment group create` with your original parameter file and the same secrets.
+- **Azure portal** — resource group → **Deployments** → select the prior successful deployment → **Redeploy**. Every non-secret parameter — `brochVersion` included — comes back prefilled, and every secret field comes back blank. Re-enter the master key (same value), the setup token (the new VM reads it into `.env`; see [Sign-in setup](#sign-in-setup)), `localDbAdminPassword` if you set one, and the registry token (`registryPassword`) if you used it: it lives only in the VM's `customData`, not the Key Vault. `accessSubdomain` is part of `customData` too: keep the prefilled value, or, if you moved the Access domain in the VM's `.env` since that deployment, enter the subdomain of `dnsZone` the VM ran with; otherwise the new VM goes back to the old domain. Other secrets left blank keep their Key Vault values (see [Retrying a failed deployment](#retrying-a-failed-deployment)).
+- **CLI** — re-run `az deployment group create` with your original parameter file and the same secrets, with `accessSubdomain` set as above.
 
 If you've upgraded in place since (see [Pulling a new Broch image](#pulling-a-new-broch-image)), change `brochVersion` to the version you're running: an in-place upgrade edits only the VM's `.env`, so the deployment record still holds the version you deployed.
 
@@ -284,8 +406,6 @@ Where to find the version you were running:
 
 - **Box dead**: resource group → **Deployments** → the prior deployment → **Inputs** shows the `brochVersion` it deployed. An in-place upgrade doesn't change that record, so if you've upgraded since, use the version you upgraded to.
 - **Box alive**: Admin → System shows the server version, or read `BROCH_VERSION` from `/opt/broch/.env` via `az vm run-command`.
-
-**Secrets with `$`, ` #` or leading/trailing spaces.** The boot fetch now writes each secret to `/opt/broch/.env` single-quoted, so docker compose passes it literally. Earlier versions let compose alter such a value (expand `$...`, cut at ` #`, trim spaces), so a master key or `localDbAdminPassword` containing one of those may differ from what Broch and Postgres actually received. When redeploying against an existing database, supply the value the old VM's containers received, not the one originally entered. While the old VM is still running, read it there (`sudo docker compose exec broch printenv BROCH_MASTER_KEY` and `sudo docker compose exec postgres printenv POSTGRES_PASSWORD`, run in `/opt/broch`).
 
 ## Pulling a new Broch image
 
@@ -300,33 +420,9 @@ az vm run-command invoke -g broch-rg -n <vmName> --command-id RunShellScript --s
 
 Caddy keeps serving across the broch restart. Broch migrates the database on boot, and a migration can't be undone, so back up the database first and set an exact version, not `latest`. Run one Broch instance per database: it doesn't cluster.
 
-**Auth0 only:** before upgrading, check that `/opt/broch/.env` has a non-empty `AUTHENTICATION__AUDIENCE` (the Identifier of your Auth0 API), and add it if not. Broch 1.34.0 and later refuse to start as Auth0 without it, and they check only after migrating the database, so an upgrade without it leaves you with a migrated database and a server that won't start. New deployments are checked for you: the template refuses an Auth0 deployment with an empty `authAudience`.
+Caddy runs the release line of the template the VM was built from (`broch-caddy:X.Y` in `/opt/broch/docker-compose.yml`). The upgrade above moves Broch only; a VM built from a newer release's template takes that release's line. A line gets weekly security rebuilds while it is the newest released line, and stops once a newer one is released.
 
 **Private / pre-release images.** The image defaults to the public `ghcr.io/broch-io/broch` — a normal deploy needs nothing. To run a private pre-release/beta image you've been granted, set `brochImage` and `registryPassword` (the `registryServer`/`registryUsername` default to GHCR, so the token is usually all you supply); the template logs in on the VM before pulling.
-
-## Upgrading an existing stack: database server verification
-
-Deployments now connect to their database with `SSL Mode=VerifyFull`: the server's certificate must chain to a trusted CA **and** name the host, not merely encrypt the link as `SSL Mode=Require` does. A VM deployed earlier keeps its old settings. Its `/opt/broch/.env` (and compose file) were written by cloud-init on first boot and are not rewritten afterwards. A redeploy over a **live** VM does not replace them either: this template's `customData` changed, and Azure rejects a `customData` change on an existing VM (`PropertyChangeNotAllowed`, see [Retrying a failed deployment](#retrying-a-failed-deployment)).
-
-- **`Managed`** — a redeploy over the live VM **fails**: the VM update is rejected with `PropertyChangeNotAllowed` (`customData` changed). Resources earlier in the deployment still update, so the `db-connection-string` Key Vault secret may already hold `SSL Mode=VerifyFull`, but the running VM's `.env` keeps `Require`. Either recreate the VM (delete the VM, then redeploy; the data disk and Key Vault persist, see [Recovering an existing installation](#recovering-an-existing-installation)), or adopt verification in place — update **both** the Key Vault secret (so a future VM recreation doesn't fetch back `Require`) and the running VM's `.env`:
-
-  ```sh
-  vaultName=<keyVaultName output>
-  current=$(az keyvault secret show --vault-name "$vaultName" --name db-connection-string --query value -o tsv)
-  updated=$(printf '%s' "$current" | sed "s|SSL Mode=Require|SSL Mode=VerifyFull|")
-  echo "$updated" | grep -q "SSL Mode=VerifyFull" || { echo "VerifyFull not set in secret; stopping"; exit 1; }
-  az keyvault secret set --vault-name "$vaultName" --name db-connection-string --value "$updated"
-
-  az vm run-command invoke -g broch-rg -n <vmName> --command-id RunShellScript --scripts '
-    cd /opt/broch
-    sed -i "s|SSL Mode=Require|SSL Mode=VerifyFull|" .env
-    grep -q "SSL Mode=VerifyFull" .env || { echo "VerifyFull not set in .env; stopping"; exit 1; }
-    docker compose up -d broch'
-  ```
-
-  The script **stops before recreating broch** if the `sed` matched nothing (the string was spelled differently). No CA file is needed: Flexible Server certificates chain to public roots in the broch image's trust store. If broch then fails its health check, **read its connection error before changing any TLS setting**: `docker compose -f /opt/broch/docker-compose.yml logs broch`. Fix the actual cause (credentials, network rules, the server not being up, or a `Host=` that is not the server's `*.postgres.database.azure.com` name). Fall back to `SSL Mode=Require` only for a confirmed certificate or hostname limitation you accept and document.
-- **`Existing`** — your own connection string is used verbatim. Change it to `SSL Mode=VerifyFull` the same way: update the `db-connection-string` secret in Key Vault (for future VMs) and `/opt/broch/.env` (then `docker compose up -d broch`). Use the server's real host name, not an IP or your own alias. If your server's CA is not publicly trusted, it also needs the CA file: put it in `/opt/broch/db-ca/`, mount it (`./db-ca:/etc/broch/db-ca:ro` on the broch service, as in the current compose file) and add `Root Certificate=/etc/broch/db-ca/<file>`.
-- **`Local`** — unaffected (Postgres runs on the VM over the private Docker network).
 
 ## Taking over an existing database
 
@@ -338,6 +434,10 @@ Pointing this VM at a database another Broch instance already uses is a **migrat
 - **Back up** the database + master key, and validate against a restored copy first.
 
 ## Teardown
+
+With `dnsSubzone=Create`, first remove the NS records for the Broch host at your domain's DNS provider:
+deleting the resource group removes the zone, and a delegation left pointing at it can be taken over
+(see [TLS](#tls--certificate--dns)).
 
 In **Existing/Managed** mode the database is separate, so the box is disposable (back up the DB + master key, not the VM) — the `<vmName>-data` disk holds only the TLS certificate store, which is re-issuable, so deleting it costs at most a fresh ACME issuance on the next deploy (avoid churning it repeatedly — see the rate-limit note under [TLS](#tls--certificate--dns)). **In `databaseMode=Local`, that same `<vmName>-data` disk holds your entire database** — a separate resource that deliberately survives VM deletion, so teardown must treat it as the thing to preserve (and the disk-cleanup step below deliberately excludes it).
 
@@ -376,4 +476,4 @@ Q='[?starts_with(name, '"'$VM'"') && !ends_with(name, '"'-data'"')].id'
 az disk list -g $RG --query "$Q" -o tsv | xargs -r az disk delete --yes --ids
 ```
 
-> **Key Vault soft-delete.** The deployment creates a Key Vault for the app secrets (`<vmName>-app-<id>`), **plus a second one for the break-glass password** (`<vmName>-bg-<id>`) in no-SSH-key mode — both deterministic (the `keyVaultName` / `breakGlassKeyVaultName` outputs). (Upgrading from the old single-vault template? Its `<vmName>-kv-<hash>` vault is left orphaned — delete it separately; see [Secrets & break-glass](#secrets--break-glass).) After a teardown that removes a vault, it stays **soft-deleted for 7 days**, and a fresh deployment into a recreated **same-name, same-region** resource group derives the same vault names and would otherwise fail with *"A vault with the same name already exists in deleted state"*. To handle this, pass the exact soft-deleted vault name(s) in **`softDeletedVaultNames`**: the deployment recovers each vault whose name it is about to reuse, then proceeds (you supply exactly the same fields either way; supplied values overwrite the recovered secrets). The **marketplace wizard fills this automatically** from a live probe of the subscription's soft-deleted vaults matching this group + region; **raw-form / Redeploy** deployers read the exact name from the error and list it. Recovery is matched on the **exact name**, which makes it robust to template-version drift: a ghost left by an **older template version** (different salt/scheme) simply is not matched — it expires on its own while this deployment creates a fresh, differently-named vault, never a hard failure. The same exact-name match makes an **auth-mode switch safe**: recreating an old SSH-key deployment in password mode finds no break-glass ghost of the new name, so it just creates one fresh (no loud failure). Recreating the group in a **different region** likewise derives fresh names — nothing to recover, leave `softDeletedVaultNames` empty. The recover pass is idempotent — over a live vault of the same name it is a no-op — so a Redeploy retry that carries the names over is safe. Why the pre-pass exists at all: Azure silently auto-recovers a soft-deleted vault on a plain PUT **only when the request matches the vault's state at deletion** — the break-glass vault (RBAC, constant properties) usually passes, but the app vault's access policy names the PREVIOUS deployment's VM identity, and every deployment mints a fresh one, so it can never match without an explicit `createMode: recover` pre-pass. Purge protection is deliberately **off** so the names stay reclaimable (`az keyvault purge` remains available if you ever need a name freed early).
+> **Key Vault soft-delete.** The deployment creates a Key Vault for the app secrets (`<vmName>-app-<id>`), **plus a second one for the break-glass password** (`<vmName>-bg-<id>`) in no-SSH-key mode — both deterministic (the `keyVaultName` / `breakGlassKeyVaultName` outputs). After a teardown that removes a vault, it stays **soft-deleted for 7 days**, and a fresh deployment into a recreated **same-name, same-region** resource group derives the same vault names and would otherwise fail with *"A vault with the same name already exists in deleted state"*. To handle this, pass the exact soft-deleted vault name(s) in **`softDeletedVaultNames`**: the deployment recovers each vault whose name it is about to reuse, then proceeds (you supply exactly the same fields either way; supplied values overwrite the recovered secrets). The **marketplace wizard fills this automatically** from a live probe of the subscription's soft-deleted vaults matching this group + region; **raw-form / Redeploy** deployers read the exact name from the error and list it. Recovery is matched on the **exact name**, which makes it robust to template-version drift: a ghost left by an **older template version** (different salt/scheme) simply is not matched — it expires on its own while this deployment creates a fresh, differently-named vault, never a hard failure. The same exact-name match makes an **auth-mode switch safe**: recreating an old SSH-key deployment in password mode finds no break-glass ghost of the new name, so it just creates one fresh (no loud failure). Recreating the group in a **different region** likewise derives fresh names — nothing to recover, leave `softDeletedVaultNames` empty. The recover pass is idempotent — over a live vault of the same name it is a no-op — so a Redeploy retry that carries the names over is safe. Why the pre-pass exists at all: Azure silently auto-recovers a soft-deleted vault on a plain PUT **only when the request matches the vault's state at deletion** — the break-glass vault (RBAC, constant properties) usually passes, but the app vault's access policy names the PREVIOUS deployment's VM identity, and every deployment mints a fresh one, so it can never match without an explicit `createMode: recover` pre-pass. Purge protection is deliberately **off** so the names stay reclaimable (`az keyvault purge` remains available if you ever need a name freed early).

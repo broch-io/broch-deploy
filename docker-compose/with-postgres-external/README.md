@@ -12,12 +12,12 @@ For the bundled-Postgres alternative (~all-in-one, simpler, less compliance-frie
 
 ```
                   ┌──────────────────────────────────────────┐
-internet ──────▶  │ caddy (80/443/443udp)                    │
+internet ──────▶  │ caddy (80/443/443udp via netns)          │
                   │   ↳ wildcard TLS via ACME DNS-01         │
                   └────────────────┬─────────────────────────┘
-                                   │ HTTP
+                                   │ HTTP to localhost:8080 (same namespace)
                   ┌────────────────▼─────────────────────────┐
-                  │ broch (8080, internal only)              │
+                  │ broch (localhost:8080 only)              │
                   └────────────────┬─────────────────────────┘
                                    │ TCP:5432 (SSL recommended)
                                    ▼
@@ -27,7 +27,7 @@ internet ──────▶  │ caddy (80/443/443udp)                    │
                   ╚══════════════════════════════════════════╝
 ```
 
-Only Caddy is reachable from outside. Broch reaches the external DB over the host's network — make sure firewall rules / VPC peering / connection-string SSL settings line up.
+Only Caddy is reachable from outside. Caddy and Broch share one network namespace, owned by the `netns` service, which publishes ports 80 and 443 and runs nothing else. Caddy reaches Broch on `localhost:8080`, Broch listens only there, and Broch trusts the client address Caddy forwards because Caddy connects from loopback, so the template sets no trusted-proxy range. Broch reaches the external DB over the host's network — make sure firewall rules / VPC peering / connection-string SSL settings line up.
 
 ## Prerequisites
 
@@ -43,8 +43,8 @@ Same as [`../with-postgres/`](../with-postgres/), plus:
 ```sh
 # 1. Copy + fill the env template
 cp .env.example .env
-$EDITOR .env   # Set BROCH_MASTER_KEY, BROCH_WILDCARD_HOSTNAME, AUTHENTICATION__*,
-               # CADDY_ACME_EMAIL, CLOUDFLARE_API_TOKEN, and BROCH_DB_CONNECTION_STRING.
+$EDITOR .env   # Set BROCH_MASTER_KEY, BROCH_WILDCARD_HOSTNAME, CADDY_ACME_EMAIL,
+               # CLOUDFLARE_API_TOKEN, and BROCH_DB_CONNECTION_STRING.
 
 # 2. Pull the images (broch, broch-caddy) + start
 docker compose up -d
@@ -64,6 +64,12 @@ If broch fails to connect to the DB at startup, the most common causes:
 - DB doesn't exist (`Database=brochdb` but no such DB on the server)
 
 Broch logs the actual Npgsql error on startup — `docker compose logs broch | grep -i postgres` will surface it.
+
+A fresh install starts in sign-in setup: set up sign-in in the app with the one-time setup token (`docker compose exec broch cat /app/broch-setup-token`, then `https://broch.example.com/setup/identity`). See [Sign-in setup](../with-postgres/README.md#sign-in-setup), which applies here unchanged.
+
+## Developer Access (optional)
+
+Set `BROCH_ACCESS_DOMAIN` in `.env` and create `*.<that domain> A 127.200.0.1`; Caddy issues the certificate and the `access-cert` service hands it to broch, exactly as in [`../with-postgres/`](../with-postgres/README.md#developer-access-optional).
 
 ## Scaling
 
@@ -99,14 +105,29 @@ The [AWS VM appliance](../../cloudformation/aws-vm/) ships this bundle for you (
 
 ```sh
 docker compose up -d               # Start
-docker compose pull caddy && docker compose up -d   # Refresh the broch-caddy image (it tracks :latest)
+docker compose pull caddy && docker compose up -d   # Refresh the broch-caddy image (it tracks its release line)
 docker compose logs -f broch caddy # Watch logs
 docker compose down                # Stop. DB is external; no data is lost.
 docker compose pull broch && docker compose up -d   # Roll forward to a new image
 ```
 
-**Upgrading with Auth0:** make sure `.env` sets `AUTHENTICATION__AUDIENCE` to the Identifier of your Auth0 API before you pull a new image. Broch 1.34.0 and later refuse to start as Auth0 without it, and they check only after migrating the database, so an upgrade without it leaves you with a migrated database and a server that won't start.
+Caddy stays on the release line `docker-compose.yml` pins (`broch-caddy:X.Y`) until you take a newer release's files from this directory (re-applying your own edits to them); a line gets weekly security rebuilds while it is the newest released line, and stops once a newer one is released.
+
+**Restarts:** Caddy and Broch run in the `netns` service's network namespace. A crash or restart of Caddy or Broch needs nothing from you, and nor does a host reboot on Docker Engine 29 or later (it waits a few seconds for `netns` before starting them); restart either by name (`docker compose restart broch`). Don't restart `netns` on its own or run `docker compose restart` for the whole stack: Caddy and Broch would stay in the old namespace, and the site would be down until you run `docker compose up -d --force-recreate`. That command is also the repair if the site is ever down after a reboot.
+
+**Boot unit (optional, recommended):** even Docker Engine 29 waits only about 5 seconds for `netns`, so a slow host can miss that and leave the site down after a reboot. The boot unit [`broch-compose.service`](../broch-compose.service) runs the repair command each time Docker starts. It sits one directory above this one, so if you copied only this directory to the host, copy the unit file too and change the first command's path. The unit runs as root with none of your shell's environment, so it acts on this host's system Docker engine, whatever `DOCKER_HOST` or your `docker context` say, and reads the stack from this directory and `.env` alone. Use it only if the stack runs on that engine and needs no variable exported in your shell: otherwise it can start a second stack with empty volumes. To install it on a host with systemd, from this directory (the last command also re-creates the stack straight away, and waits for that to finish):
+
+```sh
+sudo cp ../broch-compose.service /etc/systemd/system/
+sudo sed -i "s|^WorkingDirectory=.*|WorkingDirectory=$PWD|" /etc/systemd/system/broch-compose.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now broch-compose.service
+```
+
+A start that fails is tried again five times, a minute apart, which can take over half an hour on a slow host, and then the unit fails: `systemctl status broch-compose` shows why, and once that is fixed `sudo systemctl restart broch-compose` puts it right. `sudo systemctl stop broch-compose` ends the retries, so run it first if you take the stack down or run `docker compose` yourself while it is retrying. Without systemd, have your init system run `docker compose up -d --force-recreate` in this directory after Docker starts. The stack starts again at every boot and Docker restart once the unit is enabled, so run `sudo systemctl disable --now broch-compose.service` too if you take it down for good.
+
+Broch's log files, when you turn the log file on in the admin app, go in the `<project>_logs` volume (or the host directory `BROCH_LOG_VOLUME` names, see [`.env.example`](.env.example)), up to about 8 GB. Recovery doesn't need them.
 
 ## When to graduate from this example
 
-When you'd rather run Broch on a managed container service than look after a VM and docker-compose → the Terraform modules [`../../terraform/aws-ecs/`](../../terraform/aws-ecs/) (ECS Fargate behind an Application Load Balancer) or [`../../terraform/azure-container-apps/`](../../terraform/azure-container-apps/) (Container Apps), both beta. Each provisions its own managed Postgres (RDS / Postgres Flexible Server) and keeps its secrets in Secrets Manager / Key Vault. Broch still runs as one replica there.
+When you'd rather deploy the VM, its managed Postgres and its secrets in one step → the VM appliances [`../../bicep/azure-vm/`](../../bicep/azure-vm/) (Postgres Flexible Server, Key Vault) or [`../../cloudformation/aws-vm/`](../../cloudformation/aws-vm/) (RDS, Secrets Manager). Broch still runs as one replica there.

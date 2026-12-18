@@ -1,0 +1,15 @@
+# What a deployment keeps next to the stack: never commit any of it, even to a private repository.
+# .env holds BROCH_MASTER_KEY and your credentials.
+.env
+# What backup.sh writes: the .env copy holds the master key and the dump holds the whole database.
+broch-db-*.sql
+broch-db-*.sql.partial
+broch-env-*.backup
+broch-env-*.backup.partial
+# The READMEs' copy of the volumes: the Postgres data directory (and, in with-postgres, Caddy's
+# certificate private keys), and the copy of .env saved with it.
+broch-volumes-*.tar.gz
+broch-volumes-*.env
+# with-postgres-byo-cert's certificates and their private keys.
+with-postgres-byo-cert/certs/*
+!with-postgres-byo-cert/certs/.gitkeep

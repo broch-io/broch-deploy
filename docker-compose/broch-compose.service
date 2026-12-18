@@ -1,0 +1,40 @@
+# Optional boot unit for a Docker Compose host. It re-creates the stack each time Docker starts: at
+# boot, and when the Docker service restarts. Each variant's README gives the install steps.
+#
+# Why: Caddy and Broch join the network namespace of the `netns` container, and Docker's restart
+# policies can leave them stopped after a restart if `netns` was slow to start. Re-creating the
+# stack puts them back. Named volumes are kept.
+#
+# Stopping this unit does not stop the stack: use `docker compose down` for that. It does end the
+# retries below.
+#
+# It runs as root with none of your shell's environment, so it acts on the host's system Docker engine, not
+# what DOCKER_HOST or a `docker context` selects, and reads the stack from WorkingDirectory and its `.env` alone.
+[Unit]
+Description=Broch (Docker Compose)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The install steps set this to your compose directory, the one that holds docker-compose.yml and .env.
+WorkingDirectory=/path/to/your/compose/directory
+# On a slow host a service can miss its health check, which leaves the containers after it re-created and
+# unstarted. So a failure is retried five times, 60 s apart, and then the unit fails. With containers waiting
+# in Created, the retry is a plain `up -d`, which starts those and leaves a slow service running. With none,
+# nothing is waiting, so the retry is the repair again: a plain `up -d` would leave Caddy and Broch in the old
+# namespace and report success. So stop this unit before running `docker compose` yourself during the retries.
+# Not Restart=: that repeats --force-recreate, so it would kill the slow service each time, with no limit, and
+# bring back a stack someone just took down.
+# TimeoutStartSec fails the unit if a command hangs, since a oneshot otherwise has no limit. It is well above
+# six slow attempts.
+TimeoutStartSec=45min
+ExecStart=/bin/sh -c '/usr/bin/docker compose up -d --force-recreate && exit 0; \
+  for _ in 1 2 3 4 5; do sleep 60; \
+    if /usr/bin/docker compose ps -aq --status created | grep -q .; then /usr/bin/docker compose up -d && exit 0; \
+    else /usr/bin/docker compose up -d --force-recreate && exit 0; fi; \
+  done; exit 1'
+
+[Install]
+WantedBy=multi-user.target docker.service

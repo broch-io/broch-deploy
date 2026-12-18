@@ -1,5 +1,5 @@
 // Broch — Azure VM (Bicep). Boots the canonical with-postgres-external + Caddy compose
-// stack on an Ubuntu 24.04 VM. The VM path for Azure (alongside the ACA Bicep), for both
+// stack on an Ubuntu 24.04 VM. The Azure deploy path, for both
 // self-hosting (databaseMode=Existing, bring your own PostgreSQL) and the marketplace
 // one-click offer (databaseMode=Managed, provisions a PostgreSQL Flexible Server here).
 // See README.md.
@@ -19,37 +19,39 @@ param vmName string = 'broch'
 // must actually act on are grouped at the top instead of buried among thirty prefilled ones. Keep any
 // new secret param in this block. ---
 
-@description('REQUIRED — on every deploy AND every retry of a failed deployment (no default, so the portal Redeploy form and ARM validation both refuse an empty submission; that fail-fast is deliberate). The at-rest encryption root (BROCH_MASTER_KEY) — customer-owned, Broch never sees it. Redeploying? Enter the key you saved: the one the Azure Marketplace form generated, or the one you generated yourself. Never generate a new one for an existing installation. For a first direct deploy, generate a strong value with `openssl rand -base64 48` and store it in your own secret store; the SAME value must be supplied on every (re)deploy. For an Existing database this MUST be the key that database was encrypted with — a different key cannot decrypt its Data Protection keyring (recoverable: users re-auth and the license re-activates, but disruptive). The server also rejects values under 32 bytes at boot.')
+@description('REQUIRED — on every deploy AND every retry of a failed deployment (no default, so the portal Redeploy form and ARM validation both refuse an empty submission; that fail-fast is deliberate). The at-rest encryption root (BROCH_MASTER_KEY) — customer-owned, Broch never sees it. Redeploying? Enter the key you saved: the one the Azure Marketplace form generated, or the one you generated yourself. Never generate a new one for an existing installation. For a first direct deploy, generate a strong value with `openssl rand -base64 48` and store it in your own secret store; the SAME value must be supplied on every (re)deploy. For an Existing database this MUST be the key that database was encrypted with — a different key cannot decrypt what it protects: Broch keeps that data and starts unconfigured, in sign-in setup with no active license, until it starts with the right key again. Fix the key rather than setting Broch up again: a change an admin makes under the wrong key replaces what it kept. The server also rejects values under 32 bytes at boot.')
 @minLength(32)
 @secure()
 param brochMasterKey string
-// @minLength counts spaces; Broch also refuses a key that is only whitespace. Checked at preflight
-// like the auth guards below, and the vault secret reads the key through it.
+// @minLength counts spaces; Broch also refuses a key that is only whitespace. Checked at preflight,
+// and the vault secret reads the key through it.
 var checkedMasterKey = empty(trim(brochMasterKey)) ? fail('brochMasterKey must not be only spaces.') : brochMasterKey
 
-@description('REQUIRED whenever authProvider is set — on a FIRST deployment (the form cannot enforce this; leaving it empty then makes the appliance halt at the boot-time secret fetch, fail-closed). OIDC client secret the server uses to exchange authorization codes. On a Redeploy retry it may be left blank: the value stored by the failed attempt is reused; supply a value only to overwrite it.')
+@description('REQUIRED — on every deploy AND every retry of a failed deployment (no default, like brochMasterKey). The one-time setup token you enter on the setupUrl page to set sign-in up in the app (BROCH_SETUP_TOKEN; Broch uses it only while no identity provider is set up). The Azure Marketplace form generates it and shows it once. For a direct deploy, generate it yourself with `openssl rand -hex 32` (at least 32 characters) and save it until sign-in is set up. On a Redeploy retry before sign-in is set up, enter the same token you saved; once sign-in works, a fresh value is fine. The VM reads it at first boot only, so a new value reaches only a VM that has not booted yet or is recreated.')
+@minLength(32)
 @secure()
-param authClientSecret string = ''
+param setupToken string
+// @minLength counts characters and spaces; Broch requires 32 bytes (setup-token.min-bytes) and treats a
+// token of only whitespace as unset, so refuse that at preflight too. The vault secret reads the token
+// through this. Characters stand in for bytes (the generated token is hex). The template is stricter
+// than Broch on a blank, whitespace-only or short non-ASCII token (scripts/config-contract-targets.json).
+var checkedSetupToken = empty(trim(setupToken)) ? fail('setupToken must not be only spaces.') : setupToken
 
-@description('REQUIRED when dnsProvider=Cloudflare and certMode=Auto — on a FIRST deployment (the form cannot enforce this; leaving it empty then makes the appliance halt at the boot-time secret fetch, fail-closed). Cloudflare API token (Zone:Read + DNS:Edit). On a Redeploy retry it may be left blank: the stored value is reused.')
+@description('REQUIRED when dnsProvider=Cloudflare — on a FIRST deployment (the form cannot enforce this; leaving it empty then makes the appliance halt at the boot-time secret fetch, fail-closed). Cloudflare API token (Zone:Read + DNS:Edit). On a Redeploy retry it may be left blank: the stored value is reused.')
 @secure()
 param cloudflareApiToken string = ''
 
-@description('REQUIRED when dnsProvider=AzureDnsServicePrincipal and certMode=Auto — on a FIRST deployment (fail-closed at the boot-time fetch if omitted). Service-principal client secret. On a Redeploy retry it may be left blank: the stored value is reused.')
+@description('REQUIRED when dnsProvider=AzureDnsServicePrincipal — on a FIRST deployment (fail-closed at the boot-time fetch if omitted). Service-principal client secret. On a Redeploy retry it may be left blank: the stored value is reused.')
 @secure()
 param azureClientSecret string = ''
 
-@description('REQUIRED when dnsProvider=Route53 and certMode=Auto — on a FIRST deployment (fail-closed at the boot-time fetch if omitted). AWS access key ID for a principal with Route 53 list+change rights on the zone. On a Redeploy retry it may be left blank: the stored value is reused.')
+@description('REQUIRED when dnsProvider=Route53 — on a FIRST deployment (fail-closed at the boot-time fetch if omitted). AWS access key ID for a principal with Route 53 list+change rights on the zone. On a Redeploy retry it may be left blank: the stored value is reused.')
 @secure()
 param awsAccessKeyId string = ''
 
-@description('REQUIRED when dnsProvider=Route53 and certMode=Auto (same behaviour as awsAccessKeyId). AWS secret access key. On a Redeploy retry it may be left blank: the stored value is reused.')
+@description('REQUIRED when dnsProvider=Route53 (same behaviour as awsAccessKeyId). AWS secret access key. On a Redeploy retry it may be left blank: the stored value is reused.')
 @secure()
 param awsSecretAccessKey string = ''
-
-@description('REQUIRED when dnsProvider=DigitalOcean and certMode=Auto (same behaviour as the other DNS credentials). DigitalOcean API token with DNS write scope. On a Redeploy retry it may be left blank: the stored value is reused.')
-@secure()
-param doAuthToken string = ''
 
 @description('REQUIRED when databaseMode=Managed — on a FIRST deployment. Admin password for the provisioned PostgreSQL (8-128 chars; at least 3 of lower/upper/digit/symbol; no single quote, and no trailing backslash). On a Redeploy retry it may be left blank: the deployment reads the value the failed attempt stored in the Key Vault and applies it to the database server. Supply a value only to set or rotate the password.')
 @secure()
@@ -62,18 +64,6 @@ param databaseConnectionString string = ''
 @description('Optional password for the bundled Local PostgreSQL (databaseMode=Local). Leave empty for a zero-config default DERIVED from the resource group + VM name. That default is computable by anyone with Reader on the subscription, so SET an explicit value for any deployment where the VM identity could be compromised (Postgres has no host port, so the practical blast radius is limited to in-container code execution). If you set one (no ; or " in it, no leading or trailing space), STORE IT and re-supply the SAME value on every (re)deploy of the VM (Postgres keeps the password from when its data dir was first initialised). Ignored for Existing/Managed.')
 @secure()
 param localDbAdminPassword string = ''
-
-@description('REQUIRED when dnsProvider=GoogleCloudDns and certMode=Auto. Base64-encoded GCP service-account JSON key (roles/dns.admin on the zone). Re-enter on a Redeploy retry (delivered via customData, not the vault — a blank retry is NOT reused).')
-@secure()
-param gcpCredentialsJson string = ''
-
-@description('REQUIRED when certMode=Byo. Base64-encoded PEM fullchain (cert + intermediates) covering the apex + wildcard. Re-enter on a Redeploy retry (delivered via customData, not the vault).')
-@secure()
-param tlsCertificate string = ''
-
-@description('REQUIRED when certMode=Byo. Base64-encoded PEM private key for the wildcard cert. Re-enter on a Redeploy retry (delivered via customData, not the vault).')
-@secure()
-param tlsCertificateKey string = ''
 
 @description('Registry token/password. Empty (default) = the image is public, no login. Set this (only this) to pull a private pre-release/beta image — the server/username already default to GHCR. Re-enter on a Redeploy retry if set.')
 @secure()
@@ -94,7 +84,7 @@ param adminUsername string = 'broch'
 @description('Optional, advanced. BYO SSH public key for break-glass access. Leave empty (default) and the VM is provisioned with a generated password instead — Broch is managed via `az vm run-command` / Azure Serial Console and needs no SSH. Setting a key switches the VM to key-only auth.')
 param adminSshPublicKey string = ''
 
-@description('Optional. AAD object ID of a user/group to grant read access to the generated break-glass VM password (Key Vault Secrets User on the break-glass vault, which holds ONLY that secret) so you can retrieve it without a manual role grant. Only applies when no SSH key is supplied (otherwise there is no break-glass password). It deliberately does NOT grant the app secrets (master key, DB credential, IdP secret, DNS tokens) — those are read only by the VM managed identity; grant yourself vault-level access manually if you need to inspect them. Empty (default) grants nothing.')
+@description('Optional. AAD object ID of a user/group to grant read access to the generated break-glass VM password (Key Vault Secrets User on the break-glass vault, which holds ONLY that secret) so you can retrieve it without a manual role grant. Only applies when no SSH key is supplied (otherwise there is no break-glass password). It deliberately does NOT grant the app secrets (master key, setup token, DB credential, DNS tokens) — those are read only by the VM managed identity; grant yourself vault-level access manually if you need to inspect them. Empty (default) grants nothing.')
 param adminObjectId string = ''
 
 @description('Principal type of adminObjectId — set Group if it is an AAD group, or ServicePrincipal for a CI/CD managed identity / service principal. Lets ARM skip a type lookup that can race AAD replication and fail the role assignment.')
@@ -109,33 +99,37 @@ param adminObjectType string = 'User'
 @minLength(1)
 param dnsZone string
 
-// Broch refuses a hostname of only spaces at startup; refuse the zone at preflight instead.
-var checkedDnsZone = empty(trim(dnsZone)) ? fail('dnsZone must not be only spaces.') : dnsZone
+// Broch refuses a hostname of only spaces at startup, and a registrable one such as broch.com (the
+// Share hostname must be a subdomain): refuse a blank or one-label zone at preflight instead.
+var checkedDnsZone = empty(trim(dnsZone))
+  ? fail('dnsZone must not be only spaces.')
+  : length(filter(split(trim(dnsZone), '.'), l => !empty(l))) < 2
+  ? fail('dnsZone must be a domain of at least two labels, such as example.com.')
+  : dnsZone
 
-@description('Subdomain of dnsZone that hosts the public tunnel URLs. Default "broch" → Broch serves broch.<dnsZone> and *.broch.<dnsZone>. Leave EMPTY to serve tunnels at the zone apex itself (<dnsZone> and *.<dnsZone>). Usually a single label; a dotted value (e.g. "a.b") is accepted for a deeper subdomain.')
+@description('Must not be blank. Subdomain of dnsZone that hosts the public tunnel URLs. Default "broch" → Broch serves broch.<dnsZone> and *.broch.<dnsZone>. Broch does not run at the zone apex. Usually a single label; a dotted value (e.g. "a.b") is accepted for a deeper subdomain.')
+@minLength(1)
 param shareSubdomain string = 'broch'
+
+// Broch refuses a Share hostname that is a registrable domain (the zone apex), so a blank one is refused here.
+var checkedShareSubdomain = empty(trim(shareSubdomain)) ? fail('shareSubdomain is required and must not be only spaces: Broch does not run at the zone apex.') : shareSubdomain
+
+@description('Optional, Developer Access. Subdomain of dnsZone that Developer Access names endpoints under: "access" gives db.access.<dnsZone> and so on. Empty (default) leaves Access off. It must differ from shareSubdomain and sit neither under nor above it. Create the record *.<accessSubdomain>.<dnsZone> A 127.200.0.1 yourself: it resolves to each developer\'s own machine, never to this VM. Caddy issues the *.<accessSubdomain>.<dnsZone> certificate with the dnsProvider credential, so that credential must reach a zone that holds the Access names (see dnsZoneName). Broch reads the domain only from the deployment, never from the app; the README says how to change it on a running VM.')
+param accessSubdomain string = ''
 
 @description('Advanced. The DNS zone that actually OWNS the records, when it differs from dnsZone — i.e. the tunnel host lives on a DELEGATED subdomain that is its own DNS zone (e.g. dnsZone=example.com for the URLs, but the delegated zone is share.example.com). Leave EMPTY (default) for the common case where dnsZone IS the DNS zone. When set, auto-DNS writes the A records into THIS zone and derives the record labels as the host relative to it — the same zone the ACME/cert path already resolves, so a valid cert can no longer coexist with an A-record write that 404s. The Azure Marketplace wizard fills this from the DNS zone you pick; direct-Bicep users set it only for a delegated zone.')
 param dnsZoneName string = ''
 
-// --- TLS. Auto = Caddy auto-issues + renews the wildcard via ACME DNS-01 (pick a
-// dnsProvider). Byo = you supply the wildcard cert + key, no ACME. ---
-@allowed([
-  'Auto'
-  'Byo'
-])
-@description('Auto: Caddy auto-issues the wildcard via ACME DNS-01 (set dnsProvider). Byo: supply your own wildcard cert + key.')
-param certMode string = 'Auto'
-
+// --- TLS. Caddy issues and renews every certificate (the Share host + wildcard, and the Access
+// wildcard when accessSubdomain is set) by ACME DNS-01 with the one dnsProvider credential. A
+// customer who needs their own certificate runs Docker Compose with-postgres-byo-cert instead. ---
 @allowed([
   'Cloudflare'
   'AzureDns'
   'AzureDnsServicePrincipal'
   'Route53'
-  'GoogleCloudDns'
-  'DigitalOcean'
 ])
-@description('DNS-01 provider when certMode=Auto. AzureDns uses the VM\'s managed identity and the template auto-grants it DNS Zone Contributor (needs Owner/UAA on the zone RG). Every other provider authenticates with a credential you supply — no role assignment, so Contributor is enough to deploy.')
+@description('DNS-01 provider Caddy issues the certificates with. AzureDns uses the VM\'s managed identity and the template auto-grants it DNS Zone Contributor (needs Owner/UAA on the zone RG). Every other provider authenticates with a credential you supply — no role assignment, so Contributor is enough to deploy.')
 param dnsProvider string = 'Cloudflare'
 
 // --- Automatic DNS records. Auto = the appliance creates + maintains the apex + wildcard
@@ -144,14 +138,26 @@ param dnsProvider string = 'Cloudflare'
   'Auto'
   'Manual'
 ])
-@description('Auto (default): the appliance auto-creates and maintains the apex + wildcard A records pointing at this VM\'s public IP (deploy → sign in), reusing the dnsProvider credential. Manual: you create the A records yourself — required when a load balancer, reverse proxy, or NAT gateway sits IN FRONT of this VM (its public IP is then not what clients should resolve to), or when you manage DNS out-of-band. certMode=Byo forces Manual (no DNS credential).')
+@description('Auto (default): the appliance auto-creates and maintains the apex + wildcard A records pointing at this VM\'s public IP (deploy, then set sign-in up), reusing the dnsProvider credential. Manual: you create the A records yourself — required when a load balancer, reverse proxy, or NAT gateway sits IN FRONT of this VM (its public IP is then not what clients should resolve to), or when you manage DNS out-of-band.')
 param dnsAutoRecords string = 'Auto'
 
-@description('REQUIRED in every certMode — contact email for the Let\'s Encrypt account Caddy registers. No default on purpose: with certMode=Auto, Caddy refuses to start with an empty email (no TLS, no auto-DNS records), and in EVERY mode — Byo included, where the value is otherwise unused — the shared compose file refuses to start while it is blank. So a blank value must fail the deploy here, not produce an unreachable VM. Do not scope this requirement to Auto only.')
+// --- Subzone delegation. Create: this deployment creates a public Azure DNS zone for the Broch host
+// (<shareSubdomain>.<dnsZone>) in its own resource group, grants the VM's managed identity DNS Zone
+// Contributor on that zone only, and outputs the zone's name servers for the customer to add as NS
+// records at their parent zone. No token or access to the parent zone is needed. Existing (default)
+// is the behaviour before this option. ---
+@allowed([
+  'Existing'
+  'Create'
+])
+@description('Existing (default): use a DNS zone you already have. Create: this deployment creates a public Azure DNS zone for the Broch subdomain only (<shareSubdomain>.<dnsZone>, for example broch.example.com) in this resource group, grants the VM\'s managed identity DNS Zone Contributor on that zone alone, and outputs its name servers (subzoneNameServers); add them as NS records for that subdomain at your domain\'s DNS provider. Broch then needs no token or access to your domain\'s zone. Needs dnsProvider=AzureDns, dnsZoneResourceGroup set to this resource group, dnsZoneName empty, and Developer Access off. Choose it on the first deployment: switching it changes the VM\'s boot configuration, so a redeploy over a running VM is refused; delete the VM first (README). Deleting this resource group deletes the zone; remove the NS records first.')
+param dnsSubzone string = 'Existing'
+
+@description('REQUIRED — contact email for the Let\'s Encrypt account Caddy registers. No default on purpose: Caddy refuses to start with an empty email (no TLS, no auto-DNS records), and the shared compose file refuses to start while it is blank. So a blank value must fail the deploy here, not produce an unreachable VM.')
 @minLength(3)
 param acmeEmail string
 
-@description('Resource group of the Azure DNS zone — required for dnsProvider=AzureDns or AzureDnsServicePrincipal (zone in this deployment\'s subscription).')
+@description('Resource group of the Azure DNS zone — required for dnsProvider=AzureDns or AzureDnsServicePrincipal (zone in this deployment\'s subscription). With dnsSubzone=Create, set it to this deployment\'s resource group: the zone is created there.')
 param dnsZoneResourceGroup string = ''
 
 @description('Azure AD tenant ID of the service principal — dnsProvider=AzureDnsServicePrincipal.')
@@ -160,11 +166,8 @@ param azureTenantId string = ''
 @description('Service-principal (app registration) client ID, pre-granted DNS Zone Contributor on the zone — dnsProvider=AzureDnsServicePrincipal.')
 param azureClientId string = ''
 
-@description('GCP project ID hosting the Cloud DNS zone — dnsProvider=GoogleCloudDns.')
-param gcpProject string = ''
-
-@description('Broch server image tag the VM is created with. Defaults to a concrete pinned version (NOT latest) so a recreated VM never silently rolls the database across an EF-migration boundary; new releases of this template bump this default. It takes effect only when the VM is created or recreated: it is part of the VM\'s boot configuration (customData), which Azure will not change on an existing VM, so a redeploy over a live VM that changes it is rejected (PropertyChangeNotAllowed). Upgrade a running VM in place instead (README, "Pulling a new Broch image"). Recreating an existing installation? Enter the version it currently runs, because a newer version migrates the database irreversibly. The Redeploy button on the prior deployment pre-fills the version that deployment used; if you have upgraded in place since, enter the version you upgraded to. 1.29.0+ is required for dnsAutoRecords=Auto (it serves /internal/public-ip, which caddy-dynamicdns polls to write the A records).')
-param brochVersion string = '1.36.0'
+@description('Broch server image tag the VM is created with. Defaults to a concrete pinned version (NOT latest) so a recreated VM never silently rolls the database across an EF-migration boundary; new releases of this template bump this default. It takes effect only when the VM is created or recreated: it is part of the VM\'s boot configuration (customData), which Azure will not change on an existing VM, so a redeploy over a live VM that changes it is rejected (PropertyChangeNotAllowed). Upgrade a running VM in place instead (README, "Pulling a new Broch image"). Recreating an existing installation? Enter the version it currently runs, because a newer version migrates the database irreversibly. The Redeploy button on the prior deployment pre-fills the version that deployment used; if you have upgraded in place since, enter the version you upgraded to. 2.1.0 or later is required: sign-in is set up in the app.')
+param brochVersion string = '2.1.3'
 
 @description('Broch server image repository (no tag). Default is the public image. Override for a private mirror or a pre-release/beta image you have been granted access to — set the registry* params below for the pull credential.')
 param brochImage string = 'ghcr.io/broch-io/broch'
@@ -206,59 +209,6 @@ param dataDiskSizeGb int = 4
 @description('Compute size for the provisioned PostgreSQL (Managed mode).')
 param postgresSkuName string = 'Standard_B1ms'
 
-// --- Identity provider (boot floor). Set what your provider needs; leave the rest ''. The client
-// SECRET lives in the secrets block at the top (form-order); setting authProvider without it fails
-// closed at the boot-fetch — secretless/public-client OIDC is not supported via this template. ---
-@description('Auth0 | AzureAd | EntraExternalId | Okta | Oidc')
-param authProvider string = ''
-param authClientId string = ''
-@description('Comma-separated role/group names that grant admin access. Your first admin signs in holding one of these.')
-param authAdminRoles string = 'broch_admin'
-param authDomain string = ''
-param authTenantId string = ''
-param authInstance string = ''
-param authAuthority string = ''
-@description('Required for Auth0: the Identifier of the Auth0 API your Broch application has user access to. Ignored by other providers.')
-@maxLength(500)
-param authAudience string = ''
-
-// Broch refuses to start as Auth0 without an audience, and only after the VM is built and the
-// database migrated. This variable depends only on parameters, so ARM evaluates it at preflight
-// validation and the fail() stops the deployment before any resource exists. Cloud-init reads the
-// audience through it (not authAudience directly), which keeps the check wired in. Provider match
-// is case-insensitive, as Broch binds it.
-var checkedAuthAudience = toLower(trim(authProvider)) == 'auth0' && empty(trim(authAudience))
-  ? fail('authAudience is required when authProvider is Auth0: set it to the Identifier of the Auth0 API your Broch application has user access to.')
-  : authAudience
-
-// The rest of Broch's sign-in startup checks, the same way: each fail()s at preflight, and
-// cloud-init reads the provider through this variable. A blank authProvider is the in-app setup
-// path, which Broch allows only when no other sign-in value is set either (the raw empty() here
-// matches its check: a value of spaces counts as set). An authAuthority waives the domain, tenant
-// and instance checks, as it does in the server. The client secret is not checked: a Redeploy
-// retry leaves it blank on purpose, and the boot-time fetch fails closed without one (above).
-var authProviderKey = toLower(trim(authProvider))
-var authAuthoritySet = !empty(trim(authAuthority))
-var entraAuthorityParts = parseUri(authProviderKey == 'azuread' && !empty(authAuthority) ? authAuthority : 'https://unset.invalid/v2.0')
-var authAuthorityV2 = toLower(entraAuthorityParts.scheme) == 'https' && !empty(entraAuthorityParts.host) && !contains(authAuthority, '?') && !contains(authAuthority, '#') && length(filter(split(entraAuthorityParts.path, '/'), part => !empty(part))) == 2 && last(concat([''], filter(split(entraAuthorityParts.path, '/'), part => !empty(part)))) == 'v2.0'
-var checkedAuthProvider = !empty(authProvider) && empty(authProviderKey)
-  ? fail('authProvider must not be only spaces: leave it empty to set up sign-in in the app.')
-  : !empty(authProviderKey) && !contains(['auth0', 'azuread', 'entraexternalid', 'okta', 'oidc'], authProviderKey)
-  ? fail('authProvider must be one of Auth0, AzureAd, EntraExternalId, Okta, Oidc, or blank to set up sign-in in the app.')
-  : empty(authProviderKey) && (!empty(authClientId) || !empty(authClientSecret) || !empty(authTenantId) || !empty(authDomain))
-  ? fail('authProvider is required when authClientId, authClientSecret, authTenantId or authDomain is set: Broch refuses to start without it.')
-  : !empty(authProviderKey) && empty(authClientId)
-  ? fail('authClientId is required when authProvider is set.')
-  : authProviderKey == 'oidc' && !authAuthoritySet
-  ? fail('authAuthority is required when authProvider is Oidc: set it to your IdP\'s issuer URL.')
-  : contains(['auth0', 'okta'], authProviderKey) && !authAuthoritySet && empty(trim(authDomain))
-  ? fail('authDomain is required when authProvider is Auth0 or Okta (e.g. your-tenant.auth0.com).')
-  : contains(['azuread', 'entraexternalid'], authProviderKey) && !authAuthoritySet && (empty(trim(authInstance)) || empty(trim(authTenantId)))
-  ? fail('authInstance and authTenantId are required when authProvider is AzureAd or EntraExternalId (authInstance is your cloud\'s Microsoft login endpoint for AzureAd, your tenant\'s ciamlogin endpoint for EntraExternalId).')
-  : authProviderKey == 'azuread' && !empty(authAuthority) && !authAuthorityV2
-  ? fail('authAuthority for AzureAd must be an HTTPS Entra v2.0 authority ending in /v2.0, without a query or fragment. Leave it blank to derive it from authInstance and authTenantId.')
-  : authProvider
-
 // Every parameter whose value lands in /opt/broch/.env: the settings cloud-init writes, and the
 // secrets the boot-fetch appends from Key Vault. Both write them single-quoted, which docker compose
 // takes literally (unquoted, it would trim them, cut them at " #" and expand any $VAR in them). A
@@ -268,26 +218,17 @@ var checkedAuthProvider = !empty(authProvider) && empty(authProviderKey)
 var envFileParameters = {
   dnsZone: dnsZone
   shareSubdomain: shareSubdomain
+  accessSubdomain: accessSubdomain
   acmeEmail: acmeEmail
   dnsZoneResourceGroup: dnsZoneResourceGroup
   azureTenantId: azureTenantId
   azureClientId: azureClientId
-  gcpProject: gcpProject
-  authProvider: authProvider
-  authClientId: authClientId
-  authAdminRoles: authAdminRoles
-  authDomain: authDomain
-  authTenantId: authTenantId
-  authInstance: authInstance
-  authAuthority: authAuthority
-  authAudience: authAudience
   brochMasterKey: brochMasterKey
-  authClientSecret: authClientSecret
+  setupToken: setupToken
   cloudflareApiToken: cloudflareApiToken
   azureClientSecret: azureClientSecret
   awsAccessKeyId: awsAccessKeyId
   awsSecretAccessKey: awsSecretAccessKey
-  doAuthToken: doAuthToken
   postgresAdminPassword: postgresAdminPassword
   databaseConnectionString: databaseConnectionString
   localDbAdminPassword: localDbAdminPassword
@@ -306,7 +247,7 @@ var checkedLocalDbAdminPassword = databaseMode == 'Local' && (contains(localDbAd
 
 // Managed mode provisions a PRIVATE Flex Server below; its connection string is built from
 // the server's deterministic FQDN (no resource reference, so it stays valid when Managed is
-// off) — the same construction the azure-container-apps template uses.
+// off).
 // The name carries the SAME deterministic salt as the Key Vaults (kvId, below): flexible-server
 // names are GLOBAL — the server owns <name>.postgres.database.azure.com even in private-access
 // mode (the private DNS zone only changes how it resolves inside the VNet, not the reservation).
@@ -355,18 +296,16 @@ var selectedCompose = databaseMode == 'Local' ? composeLocal : composeExternal
 var usePassword = empty(adminSshPublicKey)
 var generatedVmPassword = '${vmPasswordSeed}X9'
 // The Key Vault is now ALWAYS created: it holds the high-value deploy-time secrets (master key, DB
-// credential, IdP secret, DNS-01 tokens) that the VM's user-assigned managed identity reads at boot,
+// credential, setup token, DNS-01 tokens) that the VM's user-assigned managed identity reads at boot,
 // instead of those values living in customData (base64, ARM-Reader-readable). The generated break-glass
-// password (no-SSH-key mode) lives in a SECOND vault the VM identity can't read (see bgKeyVault). (The BYO
-// TLS cert/key, GCP creds JSON, and registry token are NOT yet migrated -- they remain in customData; see
-// the README follow-up note.) So every deploy creates a Key Vault -- two in no-SSH-key mode -- each with
+// password (no-SSH-key mode) lives in a SECOND vault the VM identity can't read (see bgKeyVault). (The
+// registry token is NOT yet migrated -- it remains in customData; see the README follow-up note.) So every deploy creates a Key Vault -- two in no-SSH-key mode -- each with
 // the 7-day soft-delete-on-teardown behaviour (see README).
 
 // --- TLS config selection ---
-// Auto mode: build the tls.caddy fragment the Caddyfile imports, per DNS provider. All provider
-// modules are compiled into the broch-caddy image (see Caddy.Dockerfile), so this is just config.
-// Byo mode: the BYO-cert Caddyfile (:443 catch-all) reads the supplied cert from /etc/caddy/certs;
-// tls.caddy is unused. Caddyfiles come from broch-deploy (single source).
+// Build the tls.caddy fragment the Caddyfile imports, per DNS provider. All provider modules are
+// compiled into the broch-caddy image (see Caddy.Dockerfile), so this is just config. Caddyfiles come
+// from broch-deploy (single source).
 // Azure managed identity = omit tenant/client/secret; service principal = include them.
 // The per-provider tls fragments (with DNS-01 propagation tuning baked in) come from the CANONICAL
 // single source docker-compose/caddy-tls/<provider>.caddy -- one definition, consumed by every deploy
@@ -377,30 +316,60 @@ var tlsCloudflare = loadTextContent('../../docker-compose/caddy-tls/cloudflare.c
 var tlsAzureMi = loadTextContent('../../docker-compose/caddy-tls/azure-mi.caddy')
 var tlsAzureSpn = loadTextContent('../../docker-compose/caddy-tls/azure-spn.caddy')
 var tlsRoute53 = loadTextContent('../../docker-compose/caddy-tls/route53.caddy')
-var tlsGoogle = loadTextContent('../../docker-compose/caddy-tls/googleclouddns.caddy')
-var tlsDigitalOcean = loadTextContent('../../docker-compose/caddy-tls/digitalocean.caddy')
-var autoTlsCaddy = dnsProvider == 'Cloudflare' ? tlsCloudflare : (dnsProvider == 'AzureDns' ? tlsAzureMi : (dnsProvider == 'AzureDnsServicePrincipal' ? tlsAzureSpn : (dnsProvider == 'Route53' ? tlsRoute53 : (dnsProvider == 'GoogleCloudDns' ? tlsGoogle : tlsDigitalOcean))))
-var tlsCaddyContent = certMode == 'Byo' ? '# BYO-cert mode: TLS is set in the Caddyfile; this fragment is unused.\n' : autoTlsCaddy
+var autoTlsCaddy = dnsProvider == 'Cloudflare' ? tlsCloudflare : (dnsProvider == 'AzureDns' ? tlsAzureMi : (dnsProvider == 'AzureDnsServicePrincipal' ? tlsAzureSpn : tlsRoute53))
 // The ONE public hostname, composed from the zone + share subdomain — a single structural
-// definition, so there is no separate full-hostname param that could disagree with the zone. Empty
-// shareSubdomain => the share lives at the zone apex. Fanned out to both Caddy and broch in the
+// definition, so there is no separate full-hostname param that could disagree with the zone. Always a
+// subdomain: Broch refuses a Share hostname at the zone apex. Fanned out to both Caddy and broch in the
 // compose (via BROCH_WILDCARD_HOSTNAME); the auto-DNS runcmd derives the record labels from the
 // zone + subdomain directly.
-var wildcardHostname = empty(shareSubdomain) ? checkedDnsZone : '${shareSubdomain}.${checkedDnsZone}'
-// Automatic apex+wildcard A-record management (dynamic-dns.caddy). Byo-cert has no DNS
-// credential, so it can never auto-manage records — force Manual there. cloud-init renders
-// the caddy-dynamicdns block from this + dnsProvider + the zone + share subdomain when Auto.
-var effectiveDnsAuto = certMode == 'Byo' ? 'Manual' : dnsAutoRecords
+var shareHost = '${checkedShareSubdomain}.${checkedDnsZone}'
+// The template applies Broch's Access-domain cap (253 less a 63-character name and its dot) to this
+// host too, so every share name under it is a DNS name (and a created subzone's name fits).
+var wildcardHostname = length(shareHost) >= 190
+  ? fail('The Broch host (<shareSubdomain>.<dnsZone>) is longer than 189 characters, so some share names under it would not be valid DNS names.')
+  : shareHost
+// Developer Access domain, composed in dnsZone. Caddy issues its wildcard with the dnsProvider
+// credential, so a credential restricted to a delegated Share-only zone cannot issue it (refused below).
+// Broch refuses to start when it equals the Share host,
+// and an Access domain under or above the Share host shares names with it, so all of those fail here,
+// at preflight (they depend only on parameters). Cloud-init reads the domain through this variable.
+var accessSub = toLower(accessSubdomain)
+var shareSub = toLower(trim(shareSubdomain))
+var accessHost = '${accessSub}.${toLower(trim(dnsZone))}'
+var accessAuthorityZone = toLower(trim(dnsZoneName))
+// Bicep has no regex: strip every allowed character and expect nothing left, then check each label.
+// Over the whole Access domain, so a dnsZone Broch would refuse in it (my_corp.com, .example.com, a
+// 64-character label) fails here too, not at Broch's start after a deployment that reported success.
+var dnsNameChars = split('a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,0,1,2,3,4,5,6,7,8,9,-,.', ',')
+var accessHostBadChars = reduce(dnsNameChars, accessHost, (cur, c) => replace(string(cur), c, ''))
+var accessHostBadLabels = filter(split(accessHost, '.'), l => empty(l) || startsWith(l, '-') || endsWith(l, '-') || length(l) >= 64)
+// Broch refuses an Access domain ending in an all-digit label, which no DNS zone has.
+var accessHostNumericEnd = empty(string(reduce(split('0,1,2,3,4,5,6,7,8,9', ','), last(split(accessHost, '.')), (cur, c) => replace(string(cur), c, ''))))
+var checkedAccessDomain = empty(accessSub)
+  ? ''
+  : endsWith(trim(dnsZone), '.')
+  ? fail('dnsZone must not end in a dot when accessSubdomain is set: enter example.com, not example.com. (the Access domain is <accessSubdomain>.<dnsZone>).')
+  : length(accessHost) >= 190
+  ? fail('<accessSubdomain>.<dnsZone> is longer than 189 characters, so some Access names under it would not be valid DNS names.')
+  : !empty(string(accessHostBadChars)) || !empty(accessHostBadLabels) || accessHostNumericEnd
+  ? fail('accessSubdomain and dnsZone must make a DNS name (<accessSubdomain>.<dnsZone>): labels of letters, digits and hyphens, separated by dots, none empty, none starting or ending with a hyphen, each at most 63 characters; the Access domain\'s last label must not be all digits.')
+  : accessSub == shareSub || endsWith(accessSub, '.${shareSub}') || endsWith(shareSub, '.${accessSub}')
+  ? fail('accessSubdomain must differ from shareSubdomain and sit neither under nor above it (Share and Access would claim the same names).')
+  : !empty(accessAuthorityZone) && accessHost != accessAuthorityZone && !endsWith(accessHost, '.${accessAuthorityZone}')
+  ? fail('dnsZoneName does not contain the Access domain, so the DNS credential cannot issue the Access certificate. Use a DNS zone that holds both the Share and the Access names, leave accessSubdomain empty, or run Docker Compose with-postgres-byo-cert with your own certificates.')
+  // The value the checks above measured, trimmed and in lower case (as Broch stores it), so no
+  // stray whitespace or unchecked spelling reaches BROCH_ACCESS_DOMAIN.
+  : accessHost
 // Mirror selectedCompose's mode branch so a Local-mode VM loads the Caddyfile from the same template
-// dir as its compose. The Auto-mode Caddyfiles are byte-identical today, so this is drift-insurance,
-// not a behaviour change; Byo mode uses its own variant.
-var caddyfileContent = certMode == 'Byo' ? loadTextContent('../../docker-compose/with-postgres-byo-cert/Caddyfile') : (databaseMode == 'Local' ? loadTextContent('../../docker-compose/with-postgres/Caddyfile') : loadTextContent('../../docker-compose/with-postgres-external/Caddyfile'))
+// dir as its compose. The two Caddyfiles are byte-identical today, so this is drift-insurance, not a
+// behaviour change.
+var caddyfileContent = databaseMode == 'Local' ? loadTextContent('../../docker-compose/with-postgres/Caddyfile') : loadTextContent('../../docker-compose/with-postgres-external/Caddyfile')
 
 // Both Azure DNS modes need the subscription id. Only the managed-identity mode gets a VM
 // identity + the auto role grant; the service-principal mode (and every non-Azure provider)
 // authenticates with the supplied credential, so no identity and no role assignment.
-var usesAzureDns = certMode == 'Auto' && (dnsProvider == 'AzureDns' || dnsProvider == 'AzureDnsServicePrincipal')
-var azureDnsManagedIdentity = certMode == 'Auto' && dnsProvider == 'AzureDns'
+var usesAzureDns = dnsProvider == 'AzureDns' || dnsProvider == 'AzureDnsServicePrincipal'
+var azureDnsManagedIdentity = dnsProvider == 'AzureDns'
 // Caddy's Azure DNS provider reads the zone's resource group from AZURE_DNS_RESOURCE_GROUP in both
 // modes, for the certificate and the A records alike; blank, it can't issue the certificate. This
 // depends only on parameters, so the fail() stops the deployment at preflight. Cloud-init reads the
@@ -409,9 +378,36 @@ var checkedDnsZoneResourceGroup = usesAzureDns && empty(trim(dnsZoneResourceGrou
   ? fail('dnsZoneResourceGroup is required when dnsProvider is AzureDns or AzureDnsServicePrincipal: set it to the resource group of your Azure DNS zone.')
   : dnsZoneResourceGroup
 var azureSubscriptionId = usesAzureDns ? subscription().subscriptionId : ''
-// GCP Cloud DNS: Caddy reads the service-account JSON via GOOGLE_APPLICATION_CREDENTIALS (ADC);
-// cloud-init writes it (base64) into the certs dir already mounted into the Caddy container.
-var gcpCredsPath = (certMode == 'Auto' && dnsProvider == 'GoogleCloudDns') ? '/etc/caddy/certs/gcp-sa.json' : ''
+
+// Subzone delegation (dnsSubzone=Create). The zone is the Broch host itself, so Caddy's certificate
+// and the A records (@ and * in it) both land there, with the system-assigned identity's zone-scoped
+// grant below. The Access domain, <accessSubdomain>.<dnsZone>, is outside it, so Access is refused.
+// Every check depends only on parameters, so each fail() stops the deployment at preflight; the
+// zone's name reads this variable, which keeps them wired in. Off, the name is a placeholder that no
+// resource is created with.
+var createsSubzone = dnsSubzone == 'Create'
+var subzoneName = toLower(wildcardHostname)
+var subzoneBadChars = reduce(dnsNameChars, subzoneName, (cur, c) => replace(string(cur), c, ''))
+var subzoneBadLabels = filter(split(subzoneName, '.'), l => empty(l) || startsWith(l, '-') || endsWith(l, '-') || length(l) >= 64)
+var checkedSubzoneName = !createsSubzone
+  ? 'subzone-off.invalid'
+  : dnsProvider != 'AzureDns'
+  ? fail('dnsSubzone=Create needs dnsProvider=AzureDns: the deployment creates an Azure DNS zone, and the VM\'s managed identity issues the certificate in it.')
+  : !empty(trim(dnsZoneName))
+  ? fail('Leave dnsZoneName empty with dnsSubzone=Create: the appliance writes its records into the zone the deployment creates.')
+  // Not trimmed: Caddy receives dnsZoneResourceGroup as given, so a padded name must be refused here.
+  : toLower(dnsZoneResourceGroup) != toLower(resourceGroup().name)
+  ? fail('With dnsSubzone=Create, set dnsZoneResourceGroup to this deployment\'s resource group: the deployment creates the zone there.')
+  : !empty(accessSub)
+  ? fail('Leave accessSubdomain empty with dnsSubzone=Create: the Access domain is outside the created zone, so its certificate cannot be issued there. Use dnsSubzone=Existing with a DNS zone that holds both the Share and the Access names.')
+  // Its length is already held to 189 by wildcardHostname.
+  : !empty(string(subzoneBadChars)) || !empty(subzoneBadLabels)
+  ? fail('With dnsSubzone=Create, <shareSubdomain>.<dnsZone> must be a DNS name: labels of letters, digits and hyphens, separated by dots, none empty, none starting or ending with a hyphen, each at most 63 characters (no trailing dot on dnsZone).')
+  : subzoneName
+// The zone the A records go into: with dnsSubzone=Create, the Broch host itself, so the cloud-init
+// render writes @ and * at the zone apex. (Caddy's resource group stays checkedDnsZoneResourceGroup,
+// which the check above holds to this resource group.)
+var dnsRecordsZoneName = createsSubzone ? wildcardHostname : dnsZoneName
 
 // cloud-init.yaml carries __TOKEN__ placeholders; substitute them before base64.
 // Token→value table folded over the file with reduce(). The base64 blobs are pure
@@ -422,13 +418,7 @@ var cloudInitTokens = [
   // two cannot drift. with-postgres-external normally; with-postgres (bundled DB) for Local mode.
   ['__COMPOSE_B64__', base64(selectedCompose)]
   ['__CADDYFILE_B64__', base64(caddyfileContent)]
-  ['__TLS_CADDY_B64__', base64(tlsCaddyContent)]
-  // Same null-render guard as __GCP_SA_JSON_B64__ below: tlsCertificate/tlsCertificateKey are
-  // empty in the DEFAULT certMode=Auto path, which would render `content:` (YAML null) and can
-  // abort the whole write_files step. 'e30=' (base64 '{}') keeps the entry a valid scalar; the
-  // files are inert in Auto mode (Caddy auto-issues and never reads them).
-  ['__TLS_CERT_B64__', empty(tlsCertificate) ? 'e30=' : tlsCertificate]
-  ['__TLS_KEY_B64__', empty(tlsCertificateKey) ? 'e30=' : tlsCertificateKey]
+  ['__TLS_CADDY_B64__', base64(autoTlsCaddy)]
   // .env values — the template's .env.example surface (friendly names; the compose
   // fans BROCH_WILDCARD_HOSTNAME out to both Caddy and broch's API__WILDCARDHOSTNAME).
   ['__BROCH_VERSION__', brochVersion]
@@ -437,17 +427,20 @@ var cloudInitTokens = [
   ['__REGISTRY_USERNAME__', registryUsername]
   ['__REGISTRY_PASSWORD__', registryPassword]
   ['__WILDCARD_HOSTNAME__', wildcardHostname]
+  // Developer Access: the domain (empty = off) lands in .env, where the compose fans it out to Caddy
+  // (which issues its wildcard with the dnsProvider credential) and broch; the access-cert service
+  // copies that certificate to the volume Broch reads.
+  ['__ACCESS_DOMAIN__', checkedAccessDomain]
   // Seed for broch's own public-IP setting (Api:PublicIp): the Static public IP this template
   // allocated, known here at deploy time. broch serves it to caddy-dynamicdns (which writes the
-  // apex+wildcard A records), and an admin can override it at runtime — so auto-DNS points at the
-  // IP we KNOW rather than one caddy has to discover. Always populated (unconditional); inert in
-  // Manual/Byo, where the dynamic-dns.caddy stub has no dynamic_dns block so nothing fetches it.
+  // apex+wildcard A records) -- so auto-DNS points at the IP we KNOW rather than one caddy has
+  // to discover -- and to no one else. Always populated (unconditional); inert in
+  // Manual, where the dynamic-dns.caddy stub has no dynamic_dns block so nothing fetches it.
   // Non-secret (it's published in DNS anyway), so plain in .env is fine.
   ['__PUBLIC_IP__', publicIp.properties.ipAddress]
   ['__CADDY_ACME_EMAIL__', acmeEmail]
   // Automatic A-record management: cloud-init renders /opt/broch/dynamic-dns.caddy from these.
-  // effectiveDnsAuto is 'Manual' whenever certMode=Byo (no DNS credential to manage records).
-  ['__DNS_AUTO_RECORDS__', effectiveDnsAuto]
+  ['__DNS_AUTO_RECORDS__', dnsAutoRecords]
   ['__DNS_PROVIDER__', dnsProvider]
   // dnsZone + shareSubdomain are free-text (bicep can't AllowedPattern-validate a string param like
   // CFn does), and the auto-DNS runcmd EXECUTES them, so pass them base64-encoded and decode at
@@ -458,7 +451,8 @@ var cloudInitTokens = [
   ['__SHARE_SUBDOMAIN_B64__', base64(shareSubdomain)]
   // The zone auto-DNS actually writes into — dnsZone unless a delegated subzone was supplied. Empty
   // in the common case; the render falls back to dnsZone then, so existing deploys are unchanged.
-  ['__DNS_ZONE_NAME_B64__', base64(dnsZoneName)]
+  // With dnsSubzone=Create it is the created zone, which is the Broch host itself.
+  ['__DNS_ZONE_NAME_B64__', base64(dnsRecordsZoneName)]
   // The __AZURE_*__ token names are intentionally NOT renamed — they are internal
   // substitution placeholders. The .env var NAMES they populate were renamed to
   // AZURE_DNS_* in cloud-init.yaml; "correcting" this apparent mismatch breaks substitution.
@@ -466,29 +460,14 @@ var cloudInitTokens = [
   ['__AZURE_DNS_RESOURCE_GROUP__', checkedDnsZoneResourceGroup]
   ['__AZURE_TENANT_ID__', azureTenantId]
   ['__AZURE_CLIENT_ID__', azureClientId]
-  ['__GCP_PROJECT__', gcpProject]
-  ['__GOOGLE_APP_CREDS_PATH__', gcpCredsPath]
-  // 'e30=' (base64 of '{}') when no GCP creds: an empty value renders `content: ` in the
-  // cloud-init write_files entry, which YAML parses as null and can TypeError the whole
-  // write_files step (no .env written → unconfigured VM). A valid-but-empty JSON keeps the
-  // file parseable; Caddy only reads it in GoogleCloudDns mode, so it's inert otherwise.
-  ['__GCP_SA_JSON_B64__', empty(gcpCredentialsJson) ? 'e30=' : gcpCredentialsJson]
   // Drives the cloud-init DB-connection-string gate: Local skips the connstring requirement (the
   // bundled Postgres needs none). The data-disk mount is UNCONDITIONAL in cloud-init (the disk is
   // attached in every mode) and no longer reads this token.
   ['__LOCAL_DB__', databaseMode == 'Local' ? 'true' : 'false']
-  ['__AUTH_PROVIDER__', checkedAuthProvider]
-  ['__AUTH_CLIENT_ID__', authClientId]
-  ['__AUTH_ADMIN_ROLES__', authAdminRoles]
-  ['__AUTH_DOMAIN__', authDomain]
-  ['__AUTH_TENANT_ID__', authTenantId]
-  ['__AUTH_INSTANCE__', authInstance]
-  ['__AUTH_AUTHORITY__', authAuthority]
-  ['__AUTH_AUDIENCE__', checkedAuthAudience]
   // Key Vault boot-fetch (replaces the secret values that used to be substituted into .env here, so
   // they never enter customData). cloud-init reads each named secret with the VM's user-assigned
-  // identity and appends it to .env. __KV_SECRETS__ lists ENVKEY=secret-name pairs for exactly the
-  // secrets that exist (assembled in kvSecretMap above), ';'-joined.
+  // identity and appends it to .env. __KV_SECRETS__ lists ENVKEY=secret-name pairs for the secrets the
+  // selections need (assembled in kvSecretMap below), ';'-joined.
   ['__KV_NAME__', kvName]
   // Vault DNS suffix from environment() (leading dot included, e.g. sovereign clouds differ) —
   // substituted so the compiled template carries no literal vault host (arm-ttk: DeploymentTemplate
@@ -497,10 +476,19 @@ var cloudInitTokens = [
   ['__UAI_CLIENT_ID__', vmIdentity.properties.clientId]
   ['__KV_SECRETS__', kvSecretMap]
 ]
+// Keep comments in the maintained source, but omit comment-only lines from customData so the
+// embedded compose stack keeps clear of Azure's 64-KiB limit. Preserve cloud-init's
+// format marker and every script shebang; embedded canonical Compose bytes are unchanged.
+var cloudInitSkeleton = join(filter(split(loadTextContent('cloud-init.yaml'), '\n'), line => !startsWith(trim(line), '#') || startsWith(trim(line), '#!') || trim(line) == '#cloud-config'), '\n')
 var cloudInit = checkedEnvFileParameters && checkedLocalDbAdminPassword ? reduce(
   cloudInitTokens,
-  loadTextContent('cloud-init.yaml'),
+  cloudInitSkeleton,
   (cur, t) => replace(string(cur), t[0], t[1])) : ''
+// Base64 counts UTF-8 bytes, unlike ARM string length. 65,535 decoded bytes encode to 87,380
+// characters; the next byte crosses this limit even when an input contains non-ASCII text.
+var checkedCloudInit = length(base64(cloudInit)) >= 87381
+  ? fail('VM customData exceeds 65535 UTF-8 bytes. Shorten the longest parameter values (the e-mail and host-name values land in it).')
+  : cloudInit
 
 // SSH is opt-in: only when sshAllowedCidr is set. Empty (default) = no inbound 22 at all
 // (manage via `az vm run-command` / Serial Console). Default-closed beats the old `*`.
@@ -663,7 +651,7 @@ module postgresServer 'pg.bicep' = if (databaseMode == 'Managed') {
 }
 
 // --- Customer-owned secret store. ALWAYS created now: it holds the deploy-time secrets the VM's
-// user-assigned identity reads at BOOT (master key, DB credential, IdP secret, DNS-01 tokens) instead of
+// user-assigned identity reads at BOOT (master key, setup token, DB credential, DNS-01 tokens) instead of
 // those values living in customData (base64, ARM-Reader-readable). The generated break-glass VM password
 // is kept in a SEPARATE vault (bgKeyVault, below) the VM identity canNOT read -- so a broch RCE can't use
 // the VM identity to lift the host break-glass password. ACCESS-POLICY mode (not RBAC); this deployment
@@ -683,10 +671,9 @@ module postgresServer 'pg.bicep' = if (databaseMode == 'Managed') {
 // VaultAlreadyExists — unfixable except by purge/wait. With it, cross-region recreation derives fresh
 // names (clean create, ghosts expire harmlessly) while the one recoverable case — same RG name, same
 // region — still re-derives identical names, so the recover pre-pass matches the ghost and targets the
-// right vaults. These names are also distinct from the old single-vault template's <vmName>-kv-<hash>, so on an
-// UPGRADE the app vault is created DIRECTLY in access-policy mode -- never an RBAC->access-policy flip,
-// which would need Owner/UAA and break Contributor-deployability. Length <= 24: take(vmName,12) + '-app-'
-// (5) + id (7) = 24.
+// right vaults. The app vault is always access-policy (never flipped from RBAC, which would need
+// Owner/UAA and break Contributor-deployability); its -app- name never collides with the RBAC -bg-
+// vault. Length <= 24: take(vmName,12) + '-app-' (5) + id (7) = 24.
 // The Azure Marketplace offer's create wizard probes soft-deleted vaults by these literal prefixes
 // (with the default vmName) and passes the EXACT matching names as softDeletedVaultNames, which this
 // template intersects with the names below to decide what to recover. Changing the vmName default, the
@@ -805,8 +792,9 @@ resource kvVmPassword 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = if (usePa
 }
 
 // Deploy-time secrets the VM fetches at boot (kept OUT of customData). Every deploy AND every retry
-// re-supplies them (brochMasterKey is ARM-required; the rest are enforced by the wizard on first
-// deploys and fail closed at the boot-fetch if omitted on a raw Redeploy-form retry — see kvSecretMap).
+// re-supplies them (brochMasterKey and setupToken are ARM-required; the rest are enforced by the wizard
+// on first deploys and fail closed at the boot-fetch if omitted on a raw Redeploy-form retry — see
+// kvSecretMap).
 resource secMasterKey 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = {
   parent: keyVault
   name: 'broch-master-key'
@@ -833,10 +821,12 @@ resource secPgPassword 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = if (data
   name: 'postgres-password'
   properties: { value: localDbPassword }
 }
-resource secAuthSecret 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = if (!empty(authClientSecret)) {
+// The setup token, on every deploy like the master key. Broch ignores it once an identity provider is
+// set up in the app.
+resource secSetupToken 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = {
   parent: keyVault
-  name: 'auth-client-secret'
-  properties: { value: authClientSecret }
+  name: 'broch-setup-token'
+  properties: { value: checkedSetupToken }
 }
 resource secCloudflare 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = if (!empty(cloudflareApiToken)) {
   parent: keyVault
@@ -858,15 +848,10 @@ resource secAwsSecret 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = if (!empt
   name: 'aws-secret-access-key'
   properties: { value: awsSecretAccessKey }
 }
-resource secDoToken 'Microsoft.KeyVault/vaults/secrets@2025-05-01' = if (!empty(doAuthToken)) {
-  parent: keyVault
-  name: 'do-auth-token'
-  properties: { value: doAuthToken }
-}
 
 // Optional: let the deployer read the BREAK-GLASS PASSWORD. Scoped to the break-glass VAULT (which holds
 // ONLY vm-admin-password), so adminObjectId (e.g. a shared CI/CD principal) gains read on that and nothing
-// else -- never the master key / DB credential / IdP secret / DNS tokens, which live in the app vault and
+// else -- never the master key / setup token / DB credential / DNS tokens, which live in the app vault and
 // are the VM identity's to read. Scoping to the vault (not the conditional secret resource) also avoids a
 // conditional-scope mismatch some Bicep toolchains reject. Only meaningful when a break-glass password
 // exists (no SSH key supplied); with an SSH key there is nothing to grant.
@@ -883,7 +868,7 @@ resource kvReadGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
 
 // Boot-fetch map: ENVKEY=secret-name pairs, ';'-joined. cloud-init splits this, fetches each from Key
 // Vault via the VM identity, and appends KEY=value to /opt/broch/.env. The list is a PURE FUNCTION OF
-// THE SELECTIONS (databaseMode / certMode / dnsProvider / authProvider) — deliberately NOT of which
+// THE SELECTIONS (databaseMode / dnsProvider) — deliberately NOT of which
 // secret params were supplied — for two load-bearing reasons:
 // 1. customData is identical across every same-selection attempt, and Azure REJECTS a customData
 //    change on an existing VM (PropertyChangeNotAllowed). A param-driven list would bake a DIFFERENT
@@ -891,18 +876,17 @@ resource kvReadGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
 //    leaving a VM that no corrected redeploy can ever fix (only deletion recovers it).
 // 2. Fail closed over half-deployed: the raw Redeploy form cannot make a DNS credential conditionally
 //    required, so an omitted-but-selected secret must brick the boot (fetch halts on the missing vault
-//    secret; broch.service is never enabled) rather than come up without TLS/login and look healthy.
-// Corollary (documented in the param block + README): authProvider set with no client secret —
-// secretless/public-client OIDC — fails closed too, and is unsupported via this template.
+//    secret; broch.service is never enabled) rather than come up without TLS and look healthy.
+// The setup token is always listed: it is required like the master key, and Broch ignores it once an
+// identity provider is set up in the app.
 var kvSecretMap = join(filter([
   'BROCH_MASTER_KEY=broch-master-key'
+  'BROCH_SETUP_TOKEN=broch-setup-token'
   databaseMode == 'Local' ? 'POSTGRES_PASSWORD=postgres-password' : 'BROCH_DB_CONNECTION_STRING=db-connection-string'
-  empty(authProvider) ? '' : 'AUTHENTICATION__CLIENTSECRET=auth-client-secret'
-  certMode == 'Auto' && dnsProvider == 'Cloudflare' ? 'CLOUDFLARE_API_TOKEN=cloudflare-api-token' : ''
-  certMode == 'Auto' && dnsProvider == 'AzureDnsServicePrincipal' ? 'AZURE_DNS_CLIENT_SECRET=azure-dns-client-secret' : ''
-  certMode == 'Auto' && dnsProvider == 'Route53' ? 'AWS_ACCESS_KEY_ID=aws-access-key-id' : ''
-  certMode == 'Auto' && dnsProvider == 'Route53' ? 'AWS_SECRET_ACCESS_KEY=aws-secret-access-key' : ''
-  certMode == 'Auto' && dnsProvider == 'DigitalOcean' ? 'DO_AUTH_TOKEN=do-auth-token' : ''
+  dnsProvider == 'Cloudflare' ? 'CLOUDFLARE_API_TOKEN=cloudflare-api-token' : ''
+  dnsProvider == 'AzureDnsServicePrincipal' ? 'AZURE_DNS_CLIENT_SECRET=azure-dns-client-secret' : ''
+  dnsProvider == 'Route53' ? 'AWS_ACCESS_KEY_ID=aws-access-key-id' : ''
+  dnsProvider == 'Route53' ? 'AWS_SECRET_ACCESS_KEY=aws-secret-access-key' : ''
 ], item => !empty(item)), ';')
 
 // Dedicated data disk, attached in EVERY database mode. A SEPARATE resource so state survives VM
@@ -947,7 +931,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2025-04-01' = {
     osProfile: {
       computerName: vmName
       adminUsername: adminUsername
-      customData: base64(cloudInit)
+      customData: base64(checkedCloudInit)
       // No SSH key => generated password (break-glass via Serial Console; inbound SSH stays
       // closed by default). BYO key => key-only auth, no password. The password derives from a
       // @secure() seed param; the var loses the secure flag, hence the suppression.
@@ -1006,19 +990,49 @@ resource vm 'Microsoft.Compute/virtualMachines@2025-04-01' = {
   // completion sentinel after every secret lands -- so a missed one fails closed rather than starting
   // broch half-configured.) Managed mode additionally waits for the provisioned DB (broch runs EF
   // migrations against it on boot; the chain pulls in the private DNS link too).
-  dependsOn: databaseMode == 'Managed' ? [kvVmPassword, secMasterKey, secAuthSecret, secCloudflare, secAzureDnsSecret, secAwsKeyId, secAwsSecret, secDoToken, postgresServer] : [kvVmPassword, secMasterKey, secDbConn, secPgPassword, secAuthSecret, secCloudflare, secAzureDnsSecret, secAwsKeyId, secAwsSecret, secDoToken]
+  dependsOn: databaseMode == 'Managed' ? [kvVmPassword, secMasterKey, secSetupToken, secCloudflare, secAzureDnsSecret, secAwsKeyId, secAwsSecret, postgresServer] : [kvVmPassword, secMasterKey, secDbConn, secPgPassword, secSetupToken, secCloudflare, secAzureDnsSecret, secAwsKeyId, secAwsSecret]
 }
 
 // Auto-grant the VM's managed identity "DNS Zone Contributor" on the DNS zone's resource group,
 // so Caddy's ACME DNS-01 works with NO manual post-deploy step. Scoped to the RG (Caddy is
-// configured with the RG, not a single zone — it finds the zone matching the hostname). Requires
-// the deployer to have Owner / User Access Administrator on that RG; a deployer with only
+// configured with the RG, not a single zone — it finds the zone matching the hostname, which may be
+// any ancestor of it). dnsSubzone=Create skips it: that zone is the host itself, so the grant below
+// is zone-scoped. Requires the deployer to have Owner / User Access Administrator on that RG; a
+// deployer with only
 // Contributor uses dnsProvider=AzureDnsServicePrincipal instead. RBAC propagation is eventual —
 // Caddy retries issuance until the grant lands.
-module dnsRoleAssignment 'dns-role.bicep' = if (azureDnsManagedIdentity) {
+module dnsRoleAssignment 'dns-role.bicep' = if (azureDnsManagedIdentity && !createsSubzone) {
   name: 'broch-dns-role'
   scope: resourceGroup(dnsZoneResourceGroup)
   params: {
+    principalId: vm.identity!.principalId
+  }
+}
+
+// dnsSubzone=Create: the Broch host's own public zone, in this resource group. The customer delegates
+// it from the parent zone with the NS records in the subzoneNameServers output. It goes when the
+// resource group is deleted; a new deployment's zone gets new name servers. Once it is gone, the
+// parent's NS records for it dangle and must be removed: a dangling delegation to a cloud DNS service
+// can be taken over (README, "An Azure DNS zone for Broch only").
+resource brochSubzone 'Microsoft.Network/dnsZones@2018-05-01' = if (createsSubzone) {
+  name: checkedSubzoneName
+  location: 'global'
+  properties: {
+    zoneType: 'Public'
+  }
+}
+
+// DNS Zone Contributor for the VM's system-assigned identity (the one Caddy's Azure DNS module uses) on
+// the created zone only, not its resource group: it can write the certificate challenge and the A
+// records there and nowhere else. The zone is named exactly the Broch host, so Caddy's zone lookup
+// (the SOA of _acme-challenge.<host>, once delegated) and the dynamic_dns block both name it. The
+// deployer needs Owner or User Access Administrator on this resource group, as dnsProvider=AzureDns
+// already does on the zone's. RBAC propagation is eventual; Caddy retries until the grant lands. A
+// module so the assignment's name includes the principal (dns-zone-role.bicep says why).
+module subzoneDnsRole 'dns-zone-role.bicep' = if (createsSubzone) {
+  name: 'broch-dns-zone-role'
+  params: {
+    zoneName: brochSubzone.name
     principalId: vm.identity!.principalId
   }
 }
@@ -1031,11 +1045,22 @@ var sshStateWithHint = empty(sshAllowedCidr) ? 'closed (set sshAllowedCidr to op
 // before the appliance is reachable (VM boot + image pull + DNS propagation + ACME issuance).
 // Surface it as an output so the portal shows it right when the customer is about to hit the URL,
 // so the first-boot wait is not misread as a failed deploy.
-output readiness string = 'First boot takes ~3-10 minutes: VM provisioning, container pulls, DNS propagation, and Let\'s Encrypt TLS issuance. https://${wildcardHostname} will not load until this finishes -- this is expected, not a failed deploy. The appliance is ready when https://${wildcardHostname}/healthz returns 200.'
+output readiness string = createsSubzone
+  // dnsSubzone=Create: nothing resolves until the customer's delegation exists.
+  ? 'First boot takes ~3-10 minutes, but https://${wildcardHostname} will not load until you add the NS records in subzoneDelegationHint, they resolve, and Let\'s Encrypt issues the certificate -- this is expected, not a failed deploy. The appliance is ready when https://${wildcardHostname}/healthz returns 200.'
+  : 'First boot takes ~3-10 minutes: VM provisioning, container pulls, DNS propagation, and Let\'s Encrypt TLS issuance. https://${wildcardHostname} will not load until this finishes -- this is expected, not a failed deploy. The appliance is ready when https://${wildcardHostname}/healthz returns 200.'
 output publicIpAddress string = publicIp.properties.ipAddress
-output dnsHint string = effectiveDnsAuto == 'Auto'
+output dnsHint string = dnsAutoRecords == 'Auto'
   ? 'dnsAutoRecords=Auto: the appliance creates and maintains the A records ${wildcardHostname} and *.${wildcardHostname} -> ${publicIp.properties.ipAddress} itself; there are none to create.'
+  // The created zone hides any record for the host at the parent, so Manual records go in it.
+  : createsSubzone
+  ? 'Create A records in the Azure DNS zone this deployment created, ${checkedSubzoneName} (not in ${dnsZone}): @ and * -> ${publicIp.properties.ipAddress}.'
   : 'Create A records: ${wildcardHostname} and *.${wildcardHostname} -> ${publicIp.properties.ipAddress} (DNS-only / grey-cloud on Cloudflare)'
+// Developer Access: the loopback record is the operator's (it never points at this VM, so the
+// appliance's automatic records don't make it).
+output accessDnsHint string = empty(checkedAccessDomain)
+  ? 'Developer Access is off (accessSubdomain is empty).'
+  : 'Developer Access: create *.${checkedAccessDomain} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer\'s own machine; the appliance does not create it.'
 output databaseHost string = databaseMode == 'Managed' ? pgHost : (databaseMode == 'Local' ? 'local (PostgreSQL on this VM)' : 'external (you supplied the connection string)')
 output keyVaultName string = keyVault.name
 output breakGlassKeyVaultName string = usePassword ? bgKvName : ''
@@ -1045,5 +1070,16 @@ output managedIdentityPrincipalId string = vm.?identity.?principalId ?? ''
 // Contributor goes to the system-assigned identity (managedIdentityPrincipalId above, present only in
 // that mode), which Caddy's Azure DNS module picks because it is configured without a client_id.
 output vmIdentityPrincipalId string = vmIdentity.properties.principalId
-output dnsRoleAssignment string = azureDnsManagedIdentity ? 'DNS Zone Contributor granted automatically on resource group "${dnsZoneResourceGroup}".' : '(provider authenticates with a supplied credential; no role assignment)'
+output dnsRoleAssignment string = createsSubzone
+  ? 'DNS Zone Contributor granted automatically on the created zone "${checkedSubzoneName}" only.'
+  : azureDnsManagedIdentity ? 'DNS Zone Contributor granted automatically on resource group "${dnsZoneResourceGroup}".' : '(provider authenticates with a supplied credential; no role assignment)'
+// dnsSubzone=Create: the created zone's name servers, to add as NS records for the Broch host at the
+// parent zone's DNS provider. Empty with dnsSubzone=Existing.
+output subzoneNameServers array = createsSubzone ? brochSubzone!.properties.nameServers : []
+output subzoneDelegationHint string = createsSubzone
+  ? 'At the DNS provider for ${dnsZone}, add NS records for ${checkedSubzoneName} with these values: ${join(brochSubzone!.properties.nameServers, ', ')}. Broch\'s certificate is issued once the delegation resolves; Caddy retries with a growing wait, so restart Caddy after adding them (README). Before deleting this resource group, remove these NS records: a delegation to a deleted zone can be taken over.'
+  : 'dnsSubzone is Existing: no DNS zone was created.'
+// Sign-in setup: a fresh install starts in it, and this is the page where the deployer enters the
+// setupToken they supplied (Broch 2.1.0 and later).
+output setupUrl string = uri('https://${wildcardHostname}', '/setup/identity')
 output vmAccess string = usePassword ? 'No SSH key set; inbound SSH ${sshState}. Break-glass: Azure Serial Console as "${adminUsername}" (password in Key Vault "${bgKvName}", secret "vm-admin-password"), or `az vm run-command`.' : 'SSH key set for "${adminUsername}"; inbound SSH ${sshStateWithHint}.'

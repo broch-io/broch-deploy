@@ -15,6 +15,14 @@
 	# Disable Caddy's automatic HTTPS — we're providing the cert ourselves.
 	auto_https off
 
+	# Caddy's admin API can rewrite this whole config. Its default, localhost:2019, is
+	# reachable from broch in the shared network namespace, so it listens on a socket in
+	# Caddy's own config volume instead. To reach it, run these in the caddy container:
+	# `caddy reload --config /etc/caddy/Caddyfile` (`caddy stop` takes the same flag), or
+	# `curl --unix-socket /config/caddy-admin.sock http://localhost/config/`. Caddy logs
+	# "admin endpoint on open interface" for any socket; this one is root-only.
+	admin unix//config/caddy-admin.sock
+
 	# Default email retained for completeness; not used since auto_https is off.
 }
 
@@ -28,7 +36,9 @@
 :443 {
 	tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem
 
-	reverse_proxy broch:8080 {
+	# Broch shares Caddy's network namespace (the compose netns service), so
+	# it listens on localhost, and Caddy is the loopback proxy it trusts.
+	reverse_proxy localhost:8080 {
 		header_up Host {host}
 
 		# Ride out brief broch unavailability (container restart / image

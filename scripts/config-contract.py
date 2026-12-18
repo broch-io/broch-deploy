@@ -13,17 +13,20 @@ Nothing here lists what Broch requires.
 
 It fails closed too: on a rule field, check, condition or type it doesn't know; on a key a rule checks
 that a template sends but the targets file doesn't account for; on a rule over a template input that
-produced no case; on a case that doesn't violate the rule it was built to violate; on a Terraform,
-compose or Azure error that isn't a refusal of the inputs; and on any template construct (an ARM
-function, a CloudFormation intrinsic, a shell form in a boot script) it doesn't model.
+produced no case; on a case that doesn't violate the rule it was built to violate; on a compose or
+Azure error that isn't a refusal of the inputs; and on any template construct (an ARM function, a
+CloudFormation intrinsic, a shell form in a boot script) it doesn't model.
 
 Stdlib only, except cfn-lint's template reader for CloudFormation targets. Usage:
-  python3 scripts/config-contract.py --oracle docker:ghcr.io/broch-io/broch:<version> [--target terraform/aws-ecs]
+  python3 scripts/config-contract.py --oracle docker:ghcr.io/broch-io/broch:<version> [--target docker-compose/with-postgres]
   python3 scripts/config-contract.py --oracle dotnet:/path/to/Broch.Api.dll
+
+Run it locally: `python3 scripts/contract-local.py` (`make contract` where the Makefile is present)
+judges only the targets your changes affect, with the Broch release scripts/BROCH_VERSION pins. About
+5 minutes for one compose target.
 
 Requirements (each only for the targets that need it; a missing one stops the run with a message):
   - docker, with the compose plugin (the docker: oracle, compose targets, the instances' .env files);
-  - terraform >= 1.7, with each module initialized (`terraform -chdir=terraform/<module> init -backend=false`);
   - cfn-lint for CloudFormation targets, at the version CFN_LINT_VERSION below names (`pip install
     cfn-lint==<that version>`);
   - az, logged in, with Bicep, for Bicep targets, and CONTRACT_AZURE_RESOURCE_GROUP naming a resource group
@@ -33,7 +36,6 @@ Requirements (each only for the targets that need it; a missing one stops the ru
 from __future__ import annotations
 
 import argparse
-import atexit
 import base64
 import concurrent.futures
 import importlib.util
@@ -131,7 +133,7 @@ class Rules:
         "required": set(), "minUtf8Bytes": {"minBytes"}, "base64MinBytes": {"minBytes"},
         "enum": {"type", "clrType", "allowedValues", "unsetValues"}, "positiveTimeSpan": set(),
         "binds": {"type", "clrType", "allowedValues", "unsetValues", "min", "max"}, "distinct": set(),
-        "entraV2Authority": set(),
+        "entraV2Authority": set(), "subdomain": set(), "accessDomain": set(),
     }
     OPS = {"anySet": {"op", "keys", "layer"}, "blank": {"op", "keys", "layer"}, "in": {"op", "keys", "layer", "values"}}
     VALUES = {"blank": {"absent", "empty", "whitespace"}, "layer": {"environment", "effective"},
@@ -152,8 +154,6 @@ class Rules:
                 self._known(c, f"{rule['id']} ({c['op']})", self.OPS[c["op"]])
         # Keys whose value selects which rules apply (the provider): each combination gets a valid base.
         self.forking = sorted({c["keys"][0] for r in self.all for c in r["when"] if c["op"] == "in"})
-        # Keys of the first-run gate: with none of them set, the conditional rules don't apply.
-        self.gate = sorted({k for r in self.all for c in r["when"] if c["op"] == "anySet" for k in c["keys"]})
 
     def _known(self, item: dict, where: str, fields: set) -> None:
         """Fail closed on a field or value this script doesn't model (the schema adds them without a version bump)."""
@@ -297,6 +297,18 @@ class Rules:
                     ("v2 trailing slash", "https://login.microsoftonline.com/tenant/v2.0/", True),
                     ("v2 query", "https://login.microsoftonline.com/tenant/v2.0?version=1", False),
                     ("v2 fragment", "https://login.microsoftonline.com/tenant/v2.0#fragment", False)]
+        elif check == "subdomain":
+            # Not a registrable domain (two labels, or three under a country code's public second
+            # level; a port ignored). A single label passes as a local name, and so does anything
+            # under a special-use top level (test, example, invalid, localhost); internal does not.
+            out += [("registrable", "example.com", False), ("country-code registrable", "example.co.uk", False),
+                    ("registrable with a port", "example.com:8443", False),
+                    ("registrable under internal", "broch.internal", False),  # public-surface-allow
+                    ("subdomain", "share.example.com", True), ("subdomain with a port", "share.example.com:8443", True),
+                    ("country-code subdomain", "share.example.co.uk", True),
+                    ("subdomain under internal", "share.corp.internal", True),  # public-surface-allow
+                    ("single label", "localhost", True), ("other single label", "intranet", True),
+                    ("special-use", "qa.localhost", True)]
         elif check == "positiveTimeSpan":
             out += [("zero", "00:00:00", False), ("negative", "-00:00:01", False), ("positive", "00:00:01", True),
                     ("whole days", "2", True), ("not a duration", "fifteen minutes", False)]
@@ -330,6 +342,25 @@ class Rules:
             self._raise(f"Rule {rule['id']}: no sample values for type {kind!r}")
         return out
 
+    @staticmethod
+    def access_domains(host: str) -> list[tuple[str, str, bool]]:
+        """Access domains to try beside a Share hostname of two or more labels, each with whether the
+        `accessDomain` check accepts it: a DNS name of ASCII labels (at least two, a non-numeric top
+        label, at most 189 characters; no wildcard, no IP address), not equal to, under or a parent of
+        the hostname (case and a trailing dot ignored). Blank is unset."""
+        parent = host.split(".", 1)[1]
+        longest = ("k" * 61 + ".") * 3 + "com"  # 189 characters
+        return [("empty", "", True), ("spaces", "   ", True),
+                ("sibling", "access." + parent, True),
+                ("sibling, upper case with a trailing dot", ("access." + parent).upper() + ".", True),
+                ("registrable", "corp-access.com", True), ("at the maximum", longest, True),
+                ("equal", host, False), ("equal, upper case with a trailing dot", host.upper() + ".", False),
+                ("under", "access." + host, False), ("parent", parent, False),
+                ("wildcard", "*.access." + parent, False), ("IP address", "192.0.2.10", False),
+                ("single label", "access", False), ("numeric top label", "access.example.123", False),
+                ("not ASCII", "accès.example.com", False), ("label with a leading hyphen", "-access.example.com", False),
+                ("one over the maximum", "k" + longest, False)]
+
     def first_present(self, rule: dict, config: Config) -> str | None:
         """The value a rule checks: its first key present at all (aliases), even empty."""
         return next((config[k] for k in rule["keys"] if k in config), None)
@@ -360,6 +391,15 @@ class Rules:
                     differ.expect_not.add(rid)
                     yield equal
                     yield differ
+                    continue
+                if rule["check"] == "accessDomain":
+                    # The second key (the Access domain) against the first (the Share hostname).
+                    host = base.get(keys[0]) or self.valid_value(keys[0])
+                    for label, domain, valid in self.access_domains(host):
+                        case = Case(f"{rid} [{base_name}] {keys[1]}={label}", {**base, keys[0]: host, keys[1]: domain},
+                                    rid, keys[1])
+                        (case.expect_not if valid else case.expect).add(rid)
+                        yield case
                     continue
                 for key in keys:
                     for label, value, valid in self.values(rule, key):
@@ -403,239 +443,6 @@ def lookup(env: Config, key: str) -> str | None:
     """A setting by its configuration key or env-var name, case-insensitively (as Broch reads them)."""
     name = env_name(key).lower()
     return next((v for k, v in env.items() if k.lower() == name), None)
-
-
-def hcl_string(value: str) -> str:
-    return json.dumps(value).replace("${", "$${").replace("%{", "%%{")
-
-
-def _code(line: str) -> str:
-    """An HCL line without its string contents and comments (so braces in them don't count)."""
-    out, quote, i = [], False, 0
-    while i < len(line):
-        ch = line[i]
-        if quote:
-            if ch == "\\":
-                i += 1
-            elif ch == '"':
-                quote = False
-        elif ch == '"':
-            quote = True
-        elif ch == "#" or line.startswith("//", i):
-            break
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def top_level_blocks(hcl: str) -> list[str]:
-    """The top-level blocks of an HCL file, by brace depth outside strings and comments."""
-    blocks, current, depth = [], [], 0
-    for line in hcl.splitlines():
-        if depth == 0 and not current and not _code(line).strip():
-            continue
-        current.append(line)
-        code = _code(line)
-        depth += code.count("{") - code.count("}")
-        if depth == 0:
-            blocks.append("\n".join(current))
-            current = []
-    if current:
-        raise RuntimeError("unbalanced braces in an HCL file")
-    return blocks
-
-
-class TerraformTarget:
-    """A Terraform module: verdicts from a mock-provider plan, rendering from terraform console."""
-
-    # Terraform's refusals of a module's inputs. Any other error is a broken case or harness: raised.
-    REFUSALS = {"Invalid value for variable", "No value for required variable", "Resource precondition failed",
-                "Check block assertion failed"}
-
-    # What Terraform would read from a module directory besides the module itself: an operator's
-    # variable files, override files and state. Left out of the copy the check runs in.
-    OPERATOR_FILES = re.compile(r"(terraform\.tfvars(\.json)?|.*\.auto\.tfvars(\.json)?|(.*_)?override\.tf(\.json)?"
-                                r"|terraform\.tfstate.*|\.terraform\.tfstate\.lock\.info|\.config-contract-.*)")
-
-    def __init__(self, path: str, spec: dict, values: Config, rules: Rules) -> None:
-        self.path, self.spec, self.values, self.rules = path, spec, values, rules
-        self.source_dir = os.path.join(ROOT, path)
-        self.dir = self._clean_copy()
-        self.inputs, self.fixed_keys = spec["inputs"], spec.get("fixed", [])
-        with open(os.path.join(self.dir, spec["mocks"]), encoding="utf-8") as f:
-            # The mock providers (and overrides) of the module's own tests, without its variables or runs.
-            self.mocks = "\n".join(b for b in top_level_blocks(f.read()) if b.startswith(("mock_provider", "override_")))
-        self.blocks = []
-        for name in sorted(os.listdir(self.dir)):
-            if name.endswith(".tf"):
-                with open(os.path.join(self.dir, name), encoding="utf-8") as f:
-                    self.blocks += top_level_blocks(f.read())
-        # Variables without a default: a case that leaves one out is refused at plan.
-        self.required = set()
-        for block in self.blocks:
-            m = re.match(r'variable\s+"([^"]+)"', block)
-            if m and not re.search(r"^  default\s*=", block, re.M):
-                self.required.add(m.group(1))
-
-    def _clean_copy(self) -> str:
-        """A copy of the module without the operator's files (see OPERATOR_FILES), so a terraform.tfvars
-        or *.auto.tfvars in a checkout can't change a verdict. A sibling of the module, so a
-        `${path.module}/../` read resolves as it does in place; it shares the module's initialized
-        .terraform. Removed at exit."""
-        copy = tempfile.mkdtemp(prefix=".config-contract-", dir=os.path.dirname(self.source_dir))
-        atexit.register(shutil.rmtree, copy, True)
-        for name in os.listdir(self.source_dir):
-            source = os.path.join(self.source_dir, name)
-            if self.OPERATOR_FILES.fullmatch(name):
-                continue
-            if name == ".terraform":
-                os.symlink(source, os.path.join(copy, name))
-            elif os.path.isdir(source):
-                shutil.copytree(source, os.path.join(copy, name), symlinks=True)
-            else:
-                shutil.copy2(source, copy)
-        return copy
-
-    @staticmethod
-    def env() -> dict[str, str]:
-        """The caller's environment without TF_VAR_* / TF_CLI_ARGS*, which would also change verdicts."""
-        return {k: v for k, v in os.environ.items() if not k.startswith(("TF_VAR_", "TF_CLI_ARGS"))}
-
-    def variables(self, config: Config) -> Config:
-        """The module's variables for a case: base values, then each mapped input the case sets. An input
-        the case leaves out is left out, so the module's own default applies."""
-        variables = dict(self.spec["base_vars"])
-        for key, var in self.spec["inputs"].items():
-            if key in config:
-                variables[var] = config[key]
-        return variables
-
-    def verdicts(self, cases: list[Case]) -> dict[str, tuple[bool, str]]:
-        """{case name: (accepted, the module's error)} from one `terraform test`, a file per case."""
-        test_dir = tempfile.mkdtemp(prefix=".config-contract-", dir=self.dir)
-        names = {}
-        try:
-            for i, case in enumerate(cases):
-                names[f"c{i:04d}"] = case.name
-                body = "\n".join(f"    {var} = {hcl_string(value)}" for var, value in self.variables(case.config).items())
-                with open(os.path.join(test_dir, f"c{i:04d}.tftest.hcl"), "w", encoding="utf-8") as f:
-                    f.write(f'{self.mocks}\n\nrun "case" {{\n  command = plan\n  plan_options {{\n'
-                            f'    target = [{self.spec["plan_target"]}]\n  }}\n  variables {{\n{body}\n  }}\n}}\n')
-            r = subprocess.run(["terraform", "test", f"-test-directory={os.path.basename(test_dir)}", "-json"],
-                               cwd=self.dir, env=self.env(), capture_output=True, text=True, timeout=3600)
-            status: dict[str, str] = {}
-            errors: dict[str, list[tuple[str, str]]] = {}
-            for line in r.stdout.splitlines():
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                case = os.path.basename(event.get("@testfile", "")).split(".")[0]
-                if event.get("type") == "test_run" and event["test_run"].get("progress") == "complete":
-                    status[case] = event["test_run"]["status"]
-                elif event.get("type") == "diagnostic" and event["diagnostic"]["severity"] == "error":
-                    d = event["diagnostic"]
-                    errors.setdefault(case, []).append((d["summary"], d.get("detail") or d["summary"]))
-            missing = [c for c in names if c not in status]
-            if missing:
-                raise RuntimeError(f"{self.path}: terraform test reported no result for {missing[:5]}:\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
-            out = {}
-            for c, name in names.items():
-                if status[c] == "pass":
-                    out[name] = (True, "")
-                    continue
-                found = errors.get(c) or [("(no diagnostic)", "")]
-                other = [s for s, _ in found if s not in self.REFUSALS]
-                if other:
-                    raise RuntimeError(f"{self.path}: case {name!r} failed with {other}, not a refusal of its inputs:\n{found}")
-                out[name] = (False, " | ".join(detail for _, detail in found))
-            return out
-        finally:
-            shutil.rmtree(test_dir, ignore_errors=True)
-
-    def render(self, config: Config) -> str | None:
-        """The rendered expression for a case, or None if Terraform refuses the inputs."""
-        variables = self.variables(config)
-        if self.required - set(variables):
-            return None  # Terraform refuses a plan without a required variable (console just shows it unknown)
-        args = []
-        for var, value in variables.items():
-            args += ["-var", f"{var}={value}"]
-
-        def console(expression: str) -> subprocess.CompletedProcess:
-            # A state path of its own per call: console takes the state lock, and calls run in parallel.
-            with tempfile.TemporaryDirectory(prefix="config-contract-state-") as state:
-                return subprocess.run(["terraform", "console", f"-state={state}/terraform.tfstate", *args],
-                                      input=expression + "\n", cwd=self.dir, env=self.env(),
-                                      capture_output=True, text=True, timeout=300)
-
-        r = console(f"jsonencode({self.spec['render_expression']})")
-        if r.returncode == 0 and r.stdout.strip() == "(sensitive value)":
-            # A value carrying a secret input (the cloud-init holds the client secret). nonsensitive()
-            # only on demand: some Terraform versions refuse it on a value that isn't sensitive.
-            r = console(f"nonsensitive(jsonencode({self.spec['render_expression']}))")
-        if r.returncode != 0:
-            if "Invalid value for variable" in r.stderr:
-                return None  # an input the module refuses before rendering (a variable validation)
-            raise RuntimeError(f"{self.path}: terraform console failed:\n{r.stderr[-2000:]}")
-        try:
-            return json.loads(json.loads(r.stdout.strip()))
-        except ValueError:
-            raise RuntimeError(f"{self.path}: terraform console gave no value for {config}:\n"
-                               f"stdout: {r.stdout[-1000:]}\nstderr: {r.stderr[-2000:]}")
-
-    def environment(self, config: Config) -> Config | None:
-        """What the module sends Broch for a case (env-var names), or None if Terraform refuses the inputs."""
-        rendered = self.render(config)
-        if rendered is None:
-            return None
-        if self.spec["render"] == "map":
-            env = dict(rendered)
-        else:
-            env = cloud_init_environment(rendered, self.spec["dotenv_path"], self.spec["compose_service"])
-        for name, value in env.items():
-            if not isinstance(value, str):
-                raise RuntimeError(f"{self.path}: renders {name} as {value!r}, not a string")
-        variables = self.variables(config)
-        for name, var in self.spec["secret_inputs"].items():
-            if var in variables:
-                env[name] = variables[var]
-        for name, how in self.spec["generated"].items():
-            env[name] = self.generated(name, how, env, rendered)
-        return env
-
-    def generated(self, name: str, how: dict, env: Config, rendered) -> str:
-        """A value the template generates, judged at the size its generator produces."""
-        current = lookup(env, name)
-        if "placeholder" in how:
-            if current != how["placeholder"]:
-                raise RuntimeError(f"{self.path}: expected {name}={how['placeholder']} in the render, got {current!r}")
-        elif current is not None:
-            raise RuntimeError(f"{self.path}: renders {name} itself; drop it from generated in the targets file")
-        if "random_password" in how or "command" in how:
-            # The stand-ins below model only the value's UTF-8 length: refuse a rule they can't speak for.
-            other = sorted(r["id"] for r in self.rules.all
-                           if any(env_name(k).lower() == name.lower() for k in r["keys"])
-                           and r["check"] not in ("required", "minUtf8Bytes"))
-            if other:
-                raise RuntimeError(f"{self.path}: {name} has rules {other} a length-only stand-in can't satisfy; teach scripts/config-contract.py")
-        if "random_password" in how:
-            block = next((b for b in self.blocks if re.match(rf'resource\s+"random_password"\s+"{how["random_password"]}"', b)), None)
-            m = re.search(r"^\s+length\s*=\s*(\d+)\s*$", block or "", re.M)
-            if m is None:
-                raise RuntimeError(f"{self.path}: random_password.{how['random_password']} has no literal length")
-            return "k" * int(m.group(1))
-        if "command" in how:
-            # Anchored to the whole line, so a trailing `| head -c N` can't make the size wrong.
-            found = re.findall(how["command"], rendered, re.M)
-            if len(found) != 1:
-                raise RuntimeError(f"{self.path}: expected one line matching {how['command']!r} generating {name}, found {len(found)}")
-            m = re.search(how["command"], rendered, re.M)
-            return "k" * (4 * math.ceil(int(m.group(1)) / 3))  # base64 of N bytes
-        if "stand_in" in how:
-            return self.values[how["stand_in"]]
-        raise RuntimeError(f"{self.path}: generated {name}: unknown generator {how}")
 
 
 def compose_config(where: str, compose_file: str, env_text: str, service: str) -> tuple[bool, str, Config | None]:
@@ -875,6 +682,10 @@ class CfnTarget:
             if is_deploy_time(a) or is_deploy_time(b):
                 raise RuntimeError(f"{self.path}: Fn::Equals over a deploy-time value: {node!r}")
             return a == b
+        if fn == "Fn::ValueOf" and arg == ["InstanceSubnetId", "AvailabilityZone"]:
+            # What EC2 says about a real subnet. The cases' subnets are placeholders, so they agree with
+            # whatever DataVolumeAz the case gives; a blank one is refused by its own assertion.
+            return self.evaluate({"Ref": "DataVolumeAz"}, params, sub_vars)
         if fn == "Fn::Not":
             return not self.evaluate(arg[0], params, sub_vars)
         if fn == "Fn::And":
@@ -1059,6 +870,9 @@ class CfnTarget:
             return self.evaluate(value, params)
         no_value = {"Ref": "AWS::NoValue"}
         generator = props.get("GenerateSecretString")
+        if value is None and isinstance(generator, dict) and "Fn::If" not in generator:
+            # Always generated (no parameter can supply it).
+            return self.generated_stand_in(secret_name, key, generator)
         if isinstance(value, dict) and set(value) == {"Fn::If"} and isinstance(generator, dict) \
                 and set(generator) == {"Fn::If"}:
             cond, supplied, unset = value["Fn::If"]
@@ -1067,19 +881,23 @@ class CfnTarget:
                     and supplied["Ref"] in self.parameters and unset == no_value and gen_supplied == no_value:
                 if self.condition(cond, params):
                     return self.evaluate(supplied, params)
-                if not (isinstance(how, dict) and set(how) == self.GENERATOR_FIELDS
-                        and how["ExcludePunctuation"] is True and isinstance(how["PasswordLength"], int)):
-                    raise RuntimeError(f"{self.path}: secret {secret_name} generates with {how!r}, which a "
-                                       "length-only stand-in can't model; teach scripts/config-contract.py")
-                other = sorted(r["id"] for r in self.rules.all
-                               if any(env_name(k).lower() == key.lower() for k in r["keys"])
-                               and r["check"] not in ("required", "minUtf8Bytes"))
-                if other:
-                    raise RuntimeError(f"{self.path}: {key} has rules {other} a length-only stand-in can't satisfy; "
-                                       "teach scripts/config-contract.py")
-                return "k" * how["PasswordLength"]
-        raise RuntimeError(f"{self.path}: secret {secret_name} isn't a parameter's value or a supplied-or-generated "
-                           "one; teach scripts/config-contract.py")
+                return self.generated_stand_in(secret_name, key, how)
+        raise RuntimeError(f"{self.path}: secret {secret_name} isn't a parameter's value, a generated one or a "
+                           "supplied-or-generated one; teach scripts/config-contract.py")
+
+    def generated_stand_in(self, secret_name: str, key: str, how) -> str:
+        """A stand-in of a generated value's length, for the rules a length-only stand-in can speak for."""
+        if not (isinstance(how, dict) and set(how) == self.GENERATOR_FIELDS
+                and how["ExcludePunctuation"] is True and isinstance(how["PasswordLength"], int)):
+            raise RuntimeError(f"{self.path}: secret {secret_name} generates with {how!r}, which a "
+                               "length-only stand-in can't model; teach scripts/config-contract.py")
+        other = sorted(r["id"] for r in self.rules.all
+                       if any(env_name(k).lower() == key.lower() for k in r["keys"])
+                       and r["check"] not in ("required", "minUtf8Bytes"))
+        if other:
+            raise RuntimeError(f"{self.path}: {key} has rules {other} a length-only stand-in can't satisfy; "
+                               "teach scripts/config-contract.py")
+        return "k" * how["PasswordLength"]
 
     def environment(self, config: Config) -> Config | None:
         params = self.resolved(config)
@@ -1331,11 +1149,35 @@ class Arm:
             raise RuntimeError("ARM expression: greaterOrEquals() only models integer operands")
         return a >= b
 
+    def fn_less(self, a, b):
+        if self._unresolved(a, b) or type(a) is not int or type(b) is not int:
+            raise RuntimeError("ARM expression: less() only models resolved integer operands")
+        return a < b
+
+    def fn_sub(self, a, b):
+        if self._unresolved(a, b) or type(a) is not int or type(b) is not int:
+            raise RuntimeError("ARM expression: sub() only models resolved integer operands")
+        return a - b
+
+    def fn_mod(self, a, b):
+        if self._unresolved(a, b) or type(a) is not int or type(b) is not int or b == 0:
+            raise RuntimeError("ARM expression: mod() only models resolved integers and a non-zero divisor")
+        return abs(a) % abs(b) * (-1 if a < 0 else 1)  # ARM's remainder takes the dividend's sign
+
+    def fn_indexOf(self, s, item):  # ARM compares case-insensitively; -1 when absent
+        if self._unresolved(s, item) or not isinstance(s, str) or not isinstance(item, str):
+            raise RuntimeError("ARM expression: indexOf() only models resolved strings")
+        found = s.lower().find(item.lower())
+        # In UTF-16 code units, like fn_length, so the index and length() stay comparable.
+        return -1 if found < 0 else len(s.lower()[:found].encode("utf-16-le")) // 2
+
     def fn_length(self, value):
         if self._unresolved(value):
             raise RuntimeError("ARM expression: length() over a deploy-time value")
+        if isinstance(value, str):
+            return len(value.encode("utf-16-le")) // 2
         if not isinstance(value, list):
-            raise RuntimeError("ARM expression: length() only models arrays")
+            raise RuntimeError("ARM expression: length() only models arrays or strings")
         return len(value)
 
     def fn_contains(self, container, item):
@@ -1383,20 +1225,6 @@ class Arm:
 
     def fn_split(self, s, sep):
         return str(s).split(sep)
-
-    def fn_parseUri(self, value):
-        from urllib.parse import urlsplit
-        if is_deploy_time(value):
-            raise RuntimeError("ARM expression: parseUri() of a deploy-time value")
-        try:
-            uri = urlsplit(value)
-            if not uri.scheme or not uri.hostname or any(c.isspace() for c in uri.netloc):
-                raise ValueError("absolute URI with a host required")
-            port = uri.port
-        except ValueError as exc:
-            raise TemplateFail(f"parseUri: invalid authority URI: {exc}") from exc
-        return {"scheme": uri.scheme, "host": uri.hostname, "port": port,
-                "path": uri.path, "query": "?" + uri.query if uri.query else ""}
 
     def fn_last(self, v):
         if is_deploy_time(v):
@@ -1459,13 +1287,10 @@ class Arm:
 class BicepTarget:
     """A Bicep template. Verdicts from Azure's preflight (`az deployment group validate` in a resource
     group kept for it: parameter constraints and every fail() over the parameters). What Broch gets is
-    the compiled template's own expressions evaluated here (Arm) over the case's parameters:
-
-      render "container-app": the container's env, each secretRef resolved through the app's secrets;
-      render "vm": the /opt/broch/.env its customData writes, plus what the boot fetch appends from Key
-        Vault (kvSecretMap's KEY=secret pairs: each secret must be a deployed resource with a non-empty
-        value, or the boot stops), read through the compose file the customData embeds, with real
-        `docker compose config`.
+    the compiled template's own expressions evaluated here (Arm) over the case's parameters: the
+    /opt/broch/.env its customData writes, plus what the boot fetch appends from Key Vault
+    (kvSecretMap's KEY=secret pairs: each secret must be a deployed resource with a non-empty value, or
+    the boot stops), read through the compose file the customData embeds, with real `docker compose config`.
 
     A case Azure accepts but this evaluation fail()s on is an error (the evaluation is wrong), so the
     evaluation can't silently drift from what Azure does."""
@@ -1546,30 +1371,9 @@ class BicepTarget:
     def environment(self, config: Config) -> Config | None:
         arm = Arm(self.template, self.parameters(config))
         try:
-            if self.spec["render"] == "container-app":
-                return self.container_app_env(arm)
             return self.vm_env(arm)
         except TemplateFail:
             return None
-
-    def container_app_env(self, arm: Arm) -> Config:
-        app = self.resource(arm, "Microsoft.App/containerApps")
-        secrets = {s["name"]: s.get("value") for s in arm.value(app["properties"]["configuration"]["secrets"])}
-        containers = [c for c in arm.value(app["properties"]["template"]["containers"]) if c["name"] == self.spec["container"]]
-        if len(containers) != 1:
-            raise RuntimeError(f"{self.path}: expected one container {self.spec['container']!r}")
-        env = {}
-        for entry in containers[0]["env"]:
-            if "secretRef" in entry:
-                if entry["secretRef"] not in secrets:
-                    raise BootRefused(f"{entry['name']} references secret {entry['secretRef']!r}, which the app doesn't define")
-                value = secrets[entry["secretRef"]]
-            else:
-                value = entry.get("value")
-            if not isinstance(value, str):
-                raise RuntimeError(f"{self.path}: env {entry['name']} renders as {value!r}, not a string")
-            env[entry["name"]] = value
-        return env
 
     def vm_env(self, arm: Arm) -> Config:
         vm = self.resource(arm, "Microsoft.Compute/virtualMachines")
@@ -1649,7 +1453,7 @@ def cloud_init_file(text: str, path: str) -> str:
 
 
 def make_target(path: str, spec: dict, values: Config, rules: Rules):
-    kinds = {"terraform": TerraformTarget, "compose": ComposeTarget, "cloudformation": CfnTarget, "bicep": BicepTarget}
+    kinds = {"compose": ComposeTarget, "cloudformation": CfnTarget, "bicep": BicepTarget}
     if spec["kind"] not in kinds:
         raise SystemExit(f"{path}: unknown target kind {spec['kind']!r}")
     return kinds[spec["kind"]](path, spec, values, rules)
@@ -1688,7 +1492,7 @@ def _unescape(value: str) -> str:
 def dotenv(text: str, env: Config | None = None) -> Config:
     """An env file as docker compose reads it (compose-go's dotenv): single-quoted values literal;
     double-quoted values with escapes and interpolation; unquoted values cut at ' #', trimmed and
-    interpolated. Interpolation sees the file's earlier entries (the droplet's process env adds nothing)."""
+    interpolated. Interpolation sees the file's earlier entries (the instance's process env adds nothing)."""
     out: Config = dict(env or {})
     for line in text.splitlines():
         line = line.strip()
@@ -1712,42 +1516,9 @@ def dotenv(text: str, env: Config | None = None) -> Config:
     return out
 
 
-def cloud_init_environment(text: str, dotenv_path: str, service: str) -> Config:
-    """The environment cloud-init gives Broch: its .env file (read as compose reads an env_file), then
-    the compose service's environment list (interpolated from that .env, as compose interpolates the file)."""
-    lines = text.splitlines()
-    file_env = dotenv(cloud_init_file(text, dotenv_path))
-    env = dict(file_env)
-    service_at = next((i for i, line in enumerate(lines) if re.fullmatch(rf"\s+{re.escape(service)}:\s*", line)), None)
-    if service_at is None:
-        raise RuntimeError(f"the cloud-init's compose file has no {service} service")
-    service_indent = len(lines[service_at]) - len(lines[service_at].lstrip())
-    in_environment, env_indent = False, 0
-    for line in lines[service_at + 1:]:
-        if not line.strip():
-            continue
-        current = len(line) - len(line.lstrip())
-        if current <= service_indent:
-            break
-        if line.strip() == "environment:":
-            in_environment, env_indent = True, current
-            continue
-        if in_environment:
-            if current <= env_indent:
-                in_environment = False
-                continue
-            if line.strip().startswith("#"):
-                continue
-            m = re.fullmatch(r"\s*-\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)", line)
-            if m is None:
-                raise RuntimeError(f"{service} environment entry this check can't read: {line.strip()!r}")
-            env[m.group(1)] = interpolate(m.group(2), file_env)
-    return env
-
-
 # ── The comparison ──────────────────────────────────────────────────────────────────────────────
 
-def declared(strictness: dict, case: Case, why: str, inputs: dict, rules: Rules) -> bool:
+def declared(strictness: dict, case: Case, why: str, inputs: dict) -> bool:
     """Whether a template's refusal of a case Broch accepts is one it declares (targets file). An
     `error` pattern may name the case's mutated input as {input}."""
     value = case.config.get(case.mutated or "")
@@ -1758,15 +1529,18 @@ def declared(strictness: dict, case: Case, why: str, inputs: dict, rules: Rules)
         if not re.search(strictness["error"].replace("{input}", re.escape(var or "")), why):
             return False
     names_input = var is not None and re.search(rf"\b{re.escape(var)}\b", why) is not None
-    if strictness["kind"] == "refuses_first_run":
-        return not any(rules.is_set(case.config, k) for k in rules.gate)
     if strictness["kind"] == "refuses_whitespace_only":
         return bool(value) and not value.strip() and names_input
     if strictness["kind"] == "refuses_pattern":
         return value is not None and re.search(strictness["pattern"], value) is not None and names_input
-    if strictness["kind"] == "refuses_rule_when_set":
-        # One named CloudFormation Rule, only on a case that sets the key that waives Broch's own check.
-        return why.startswith(f"Rule {strictness['rule']}:") and rules.is_set(case.config, strictness["key"])
+    if strictness["kind"] == "refuses_nested_domains":
+        # A deployment can reserve disjoint wildcard namespaces even where the server only
+        # requires distinct names. Never waive equal, blank or unrelated-domain refusals.
+        if "error" not in strictness:
+            raise SystemExit("refuses_nested_domains needs an error")
+        left, right = (case.config.get(key, "").lower() for key in strictness["keys"])
+        return bool(left and right and left != right) and (
+            left.endswith("." + right) or right.endswith("." + left))
     if strictness["kind"] == "refuses_constraint":
         # One named constraint of a parameter the case sets: CloudFormation's own wording for
         # `constraint`; otherwise the declaration's `error` (already matched above) says which.
@@ -1799,6 +1573,16 @@ def vacuous(all_cases: list[Case], oracle: Oracle, workers: int) -> list[str]:
 def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Oracle, workers: int) -> tuple[int, int, list[str]]:
     target = make_target(path, spec, values, rules)
     inputs = set(target.inputs)
+    # What the template puts before an input's value on the way to Broch (a VM's Share hostname is
+    # <shareSubdomain>.<dnsZone>, its share subdomain held by the base parameters).
+    prefixes = spec.get("prefixes", {})
+    if set(prefixes) - inputs:
+        raise SystemExit(f"{path}: prefixes names keys that are not inputs: {sorted(set(prefixes) - inputs)}")
+
+    def as_sent(key: str, value: str) -> str:
+        # A blank input composes no hostname: the template refuses it, and Broch must judge it blank
+        # too, not as the bare prefix ("broch."), which it would accept.
+        return prefixes.get(key, "") + value if value.strip() else value
     generated = {n.lower() for n in spec["generated"]} | {n.lower() for n in spec["secret_inputs"]}
     all_cases = list(rules.cases())
 
@@ -1856,7 +1640,7 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
             # else it sends (a rendered valid case, without its input keys).
             input_names = {env_name(k).lower() for k in inputs}
             sent = {k: v for k, v in fixed_env.items() if k.lower() not in input_names}
-            sent.update({env_name(k): v for k, v in case.config.items()})
+            sent.update({env_name(k): as_sent(k, v) for k, v in case.config.items()})
         return case, rendered, oracle.check(sent), boot
 
     # A template that validates none of Broch's settings (it can't: a compose .env) declares so, with
@@ -1885,12 +1669,12 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
                 if accepted:
                     for key, value in case.config.items():
                         sent = lookup(rendered, key)
-                        if value.strip() and sent != value:
+                        if value.strip() and sent != as_sent(key, value):
                             failures.append(f"CHANGES {env_name(key)}: {case.name}\n      entered {value!r}, Broch gets {sent!r}")
             if accepted and violations and not unvalidated:
                 failures.append(f"ACCEPTS what Broch refuses ({', '.join(violations)}): {case.name}\n      inputs {case.config}")
             elif not accepted and not violations:
-                if any(declared(s, case, why, target.inputs, rules)
+                if any(declared(s, case, why, target.inputs)
                        for s in spec["stricter"] + spec.get("stricter_extra", [])):
                     stricter += 1
                 else:
@@ -1914,8 +1698,8 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
     for rule in rules.all:
         if not any(k in inputs for k in rule["keys"]):
             continue
-        # A distinct rule compares two keys: the template must be able to send both.
-        if rule["check"] == "distinct" and not all(k in inputs or fixed.get(k) for k in rule["keys"]):
+        # A distinct or accessDomain rule compares two keys: the template must be able to send both.
+        if rule["check"] in ("distinct", "accessDomain") and not all(k in inputs or fixed.get(k) for k in rule["keys"]):
             continue
         possible = all(
             any(k in inputs or fixed.get(k) for k in c["keys"]) if c["op"] == "anySet"
@@ -1952,11 +1736,9 @@ EVERYTHING = ""  # a read this check can't resolve: the target depends on every 
 
 def reads_outside(path: str, target: dict) -> list[str]:
     """What a target reads from outside its own directory, derived from its source so a new read
-    can't be missed. Terraform: `${path.module}/../<dir>/...` up to the first interpolation, and the
-    mocks' directory. Any other way out of the module (a bare "../", path.root, path.cwd, abspath(),
-    a `..` module source) is not resolved: the target then depends on every file. A kind without a
-    deriver here is refused. Compose: only its compose file matters to the verdict, so nothing outside
-    the directory, unless that file names a path up out of it (outside a comment): then every file."""
+    can't be missed. A kind without a deriver here is refused. Compose: only its compose file
+    matters to the verdict, so nothing outside the directory, unless that file names a path up out
+    of it (outside a comment): then every file."""
     if target["kind"] == "bicep":
         # Every file a template pulls in at compile time is named by a literal: load*() functions,
         # `module`, `import ... from`, `using` and `extends`. Follow them through every .bicep file in
@@ -1994,31 +1776,14 @@ def reads_outside(path: str, target: dict) -> list[str]:
         with open(os.path.join(ROOT, path, target["compose_file"]), encoding="utf-8") as f:
             code = "\n".join(re.sub(r"(^|\s)#.*", "", line) for line in f.read().splitlines())
         return [EVERYTHING] if ".." in code else []
-    if target["kind"] != "terraform":
-        raise SystemExit(f"{path}: no dependency deriver for kind {target['kind']!r}; teach scripts/config-contract.py")
-    module = os.path.join(ROOT, path)
-    found = {os.path.normpath(os.path.join(path, os.path.dirname(target["mocks"]) or "."))}
-    for name in sorted(os.listdir(module)):
-        if not name.endswith(".tf"):
-            continue
-        with open(os.path.join(module, name), encoding="utf-8") as f:
-            text = f.read()
-        for rel in re.findall(r"\$\{path\.module\}/(\.\./[^\"$]*)", text):
-            found.add(os.path.normpath(os.path.join(path, os.path.dirname(rel) or ".")))
-        unresolved = re.sub(r"\$\{path\.module\}/\.\./[^\"$]*", "", text)
-        if re.search(r"\.\.[/\\\"]|\bpath\.(root|cwd)\b|\babspath\(", unresolved):
-            return [EVERYTHING]
-    if any(p.startswith("..") for p in found):
-        raise SystemExit(f"{path} reads outside the repository: {sorted(found)}")
-    return sorted(found)
+    raise SystemExit(f"{path}: no dependency deriver for kind {target['kind']!r}; teach scripts/config-contract.py")
 
 
 def affected(spec: dict, changed: list[str]) -> list[str]:
     """The targets a change can affect: each target's own directory plus what it reads from elsewhere;
     every target when a global input changed."""
     def under(path: str, prefix: str) -> bool:
-        # "." is a read of the repository root (`${path.module}/../../file`): every path is under it.
-        return prefix in (EVERYTHING, ".") or path == prefix.rstrip("/") or path.startswith(prefix.rstrip("/") + "/")
+        return prefix == EVERYTHING or path == prefix.rstrip("/") or path.startswith(prefix.rstrip("/") + "/")
 
     if any(under(f, g) for f in changed for g in GLOBAL_INPUTS):
         return list(spec["targets"])
@@ -2033,13 +1798,8 @@ def missing_requirements(oracle_kind: str, targets: dict[str, dict]) -> list[str
     need = {oracle_kind: "the oracle"}
     for path, target in targets.items():
         kind = target["kind"]
-        if kind != "terraform" or target.get("render") == "cloud-init":
-            need.setdefault("docker", f"{path} (docker compose)")
-        if kind == "terraform":
-            need.setdefault("terraform", path)
-            if not os.path.isdir(os.path.join(ROOT, path, ".terraform")):
-                problems.append(f"{path}: not initialized; run `terraform -chdir={path} init -backend=false`")
-        elif kind == "bicep":
+        need.setdefault("docker", f"{path} (docker compose)")
+        if kind == "bicep":
             need.setdefault("az", path)
         elif kind == "cloudformation":
             need.setdefault("cfn-lint", path)
@@ -2048,8 +1808,7 @@ def missing_requirements(oracle_kind: str, targets: dict[str, dict]) -> list[str
         if not found:
             hint = f"; `pip install cfn-lint=={CFN_LINT_VERSION}`" if tool == "cfn-lint" else ""
             problems.append(f"{tool}: not found (needed by {user}){hint}")
-        elif tool == "docker" and any(t["kind"] != "terraform" or t.get("render") == "cloud-init"
-                                      for t in targets.values()):
+        elif tool == "docker" and targets:
             r = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, timeout=60)
             if r.returncode != 0:
                 problems.append(f"docker compose: the compose plugin is not installed (needed by {user})")
@@ -2113,7 +1872,14 @@ def main() -> None:
         sys.exit(1 if failed else 0)
     for path, target in selected.items():
         print(f"{path}: checking ...", flush=True)
-        total, stricter, failures = check_target(path, target, spec["values"], rules, oracle, args.workers)
+        try:
+            total, stricter, failures = check_target(path, target, spec["values"], rules, oracle, args.workers)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            # A target the harness can't judge fails the run, but the targets after it are still
+            # judged: a job that runs several targets (compose, CloudFormation) reports them all.
+            print(f"{path}: ERROR, not judged:\n{e}", flush=True)
+            failed = True
+            continue
         print(f"{path}: {total} cases, {len(failures)} problems, {stricter} refused by declared strictness", flush=True)
         for failure in failures:
             print(f"  - {failure}", flush=True)

@@ -5,7 +5,9 @@
 # assertion that matters is broch's container healthcheck reaching `healthy` —
 # that proves the published image boots, runs its migrations against the
 # bundled/external Postgres, and answers /healthz through the bash /dev/tcp
-# probe, end to end on the customer-facing template.
+# probe, end to end on the customer-facing template. Then the reboot test
+# (scripts/compose-reboot-test.py) restarts the Docker daemon under the same
+# variant and fails unless the site answers again through Caddy on its own.
 #
 # Deliberately out of scope:
 #   - ACME issuance — CI has no real DNS zone or Cloudflare token. The dummy
@@ -21,7 +23,7 @@
 name: "Verify / Compose boot test"
 run-name: "Verify Compose boot test / ${{ github.event_name == 'pull_request' && format('PR to {0}', github.base_ref) || github.ref_name }}"
 
-# No paths filter on pull_request — same reason as terraform-validate.yml:
+# No paths filter on pull_request — same reason as deploy-lint.yml:
 # path-filtered workflows never report on PRs outside their paths, which
 # deadlocks any required check. This keeps the boot jobs eligible to be
 # required in the main ruleset.
@@ -31,6 +33,7 @@ on:
     branches: [main]
     paths:
       - 'docker-compose/**'
+      - 'scripts/compose-reboot-test.py'
       - '.github/workflows/boot-test.yml'
   schedule:
     - cron: '17 6 * * 1'   # Mondays 06:17 UTC — catch :latest image drift
@@ -41,6 +44,8 @@ permissions:
 jobs:
   boot:
     name: boot (${{ matrix.variant }})
+    # The reboot test stops and kills the host's Docker daemon (systemctl), so this needs a
+    # disposable VM with systemd and nothing else on it.
     runs-on: ubuntu-latest
 
     strategy:
@@ -64,12 +69,9 @@ jobs:
       # sed-replace (not append) so the values hold regardless of which
       # duplicate-key precedence the dotenv parser uses.
       #
-      # AUTHENTICATION__* stays at the template default (empty) on purpose:
-      # this is the customer's "boot first, configure IdP in-app" first-run
-      # path, and empty-provider boot is the floor this job asserts. broch
-      # < 1.26.0 crashed on the empty string (empty != absent in the enum
-      # binder; fixed in 1.26.0, older than the compose default this job boots); keep
-      # the values empty so a regression surfaces here.
+      # No identity provider is configured: this is the customer's first-run path. Sign-in
+      # setup starts only on Broch 2.1.0 or later; this job asserts only that Broch boots
+      # healthy without an identity provider.
       - name: Fill .env from the customer template
         run: |
           cp .env.example .env
@@ -131,13 +133,15 @@ jobs:
       - name: Provision external Postgres (external)
         if: matrix.variant == 'with-postgres-external'
         run: |
-          docker run -d --name pg-external \
+          docker run -d --name pg-external --restart unless-stopped \
             -e POSTGRES_DB=brochdb \
             -e POSTGRES_USER=broch \
             -e POSTGRES_PASSWORD=boot-test-pg-password \
             postgres:17-alpine
           docker compose up --no-start
           docker network connect with-postgres-external_default pg-external
+          # Its first start runs initdb. Broch exits if it connects before that ends, and --wait fails on that.
+          timeout 120 sh -c 'until docker exec pg-external pg_isready -h 127.0.0.1 -U broch; do sleep 1; done'
 
       # `--wait` blocks until every service is running (healthy where a
       # healthcheck is defined) and fails the step otherwise — this single
@@ -154,6 +158,114 @@ jobs:
           test "$broch_health" = healthy
           test "$caddy_state" = running
 
+      # Caddy's admin API can rewrite its whole config, and broch shares this network namespace, so
+      # the API must answer on its socket and never on TCP. The caddy container is in that namespace,
+      # so it sees what broch sees. `caddy reload` is the step the byo-cert README gives for a new
+      # certificate, and it finds the socket through the Caddyfile.
+      - name: Assert Caddy's admin API is on its socket, not TCP
+        run: |
+          docker compose exec -T caddy curl -fsS --max-time 10 --retry 5 --retry-all-errors --retry-delay 1 --unix-socket /config/caddy-admin.sock http://localhost/config/admin
+          echo
+          if docker compose exec -T caddy curl -fsS --max-time 3 http://127.0.0.1:2019/config/; then
+            echo "::error::Caddy's admin API answered on TCP, where broch can reach it"
+            exit 1
+          fi
+          docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --force
+
+      # Required reboot test. Caddy and broch share the network namespace the do-nothing `netns`
+      # service owns, which is safe only if a restart of the Docker daemon (a host reboot) brings
+      # the site back with nobody touching it. The script runs this variant, with this .env, on a
+      # Docker-in-Docker daemon, restarts that daemon twice (a clean stop, then a kill) and fails
+      # unless https://<host>/healthz answers 200 through Caddy after each restart with no docker
+      # compose command in between. The stack above is stopped first so it takes no CPU from the
+      # restore (Docker Engine 29 waits only up to 5 s for netns there, so this measures a quiet
+      # host; the READMEs give the repair for a host where it misses). On failure the script prints
+      # the inner stack and daemon log itself (the Diagnostics step below shows only the stack above).
+      - name: Reboot test (the site answers after Docker daemon restarts, no intervention)
+        timeout-minutes: 30
+        env:
+          VARIANT: ${{ matrix.variant }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          docker compose stop
+          python3 ../../scripts/compose-reboot-test.py "$VARIANT" 2
+
+      # The optional boot unit, installed with the READMEs' steps on this runner's real systemd, against
+      # two states only it can repair. A restart of netns alone leaves Caddy and broch in the old
+      # namespace, which no restart policy repairs. A stack stopped before Docker restarts stays down,
+      # since restart: unless-stopped honours the stop (the reboot test above shows the policies alone
+      # recover a stack that was running). The job fails if the site was not down first, or does not come
+      # back. As in the reboot test, the managed variants use Caddy's own CA: the probe needs a certificate,
+      # and CI has no DNS zone to issue one.
+      - name: Boot unit recovers a stack left down
+        timeout-minutes: 20
+        run: |
+          host="$(sed -n "s/^BROCH_WILDCARD_HOSTNAME=//p" .env | tr -d "'\"")"
+          answers() {
+            curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
+              --resolve "$host:443:127.0.0.1" "https://$host/healthz" || true
+          }
+          wait_for() {
+            for _ in $(seq 1 "$2"); do
+              [ "$(answers)" = "$1" ] && return 0
+              sleep 5
+            done
+            return 1
+          }
+          stays_down() {
+            wait_for 000 6 && sleep 15 && [ "$(answers)" = 000 ]
+          }
+          comes_back() {
+            wait_for 200 40 && return 0
+            echo "::error::the boot unit did not bring the site back $1"
+            systemctl status broch-compose.service --no-pager || true
+            sudo journalctl -u broch-compose.service --no-pager | tail -n 40
+            exit 1
+          }
+          if [ -f tls.caddy ]; then printf 'tls internal\n' > tls.caddy; fi
+          docker compose up -d --force-recreate --wait --wait-timeout 300
+          wait_for 200 24 || { echo "::error::the site never answered before the boot unit test"; exit 1; }
+          sudo cp ../broch-compose.service /etc/systemd/system/
+          sudo sed -i "s|^WorkingDirectory=.*|WorkingDirectory=$PWD|" /etc/systemd/system/broch-compose.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now broch-compose.service
+          comes_back "after its first start"
+          docker compose restart netns
+          stays_down || { echo "::error::the site still answered after netns restarted alone, so this proves nothing"; exit 1; }
+          sudo systemctl restart broch-compose.service
+          comes_back "after netns restarted alone"
+          docker compose stop
+          stays_down || { echo "::error::the site still answered after docker compose stop, so this proves nothing"; exit 1; }
+          # A stop and a start, not a restart: Requires= alone would carry a restart to the unit, and only
+          # WantedBy=docker.service starts it again when Docker starts.
+          sudo systemctl stop docker
+          sudo systemctl start docker
+          comes_back "when Docker started"
+          # A failed start is retried: without .env compose refuses, and the retry finds it back. Re-created and
+          # not started is what a missed health check leaves behind, though there Broch and its dependencies
+          # are running, and only what follows them is unstarted.
+          docker compose up --no-start --force-recreate
+          created_broch="$(docker compose ps -aq broch)"
+          stays_down || { echo "::error::the site still answered with the containers unstarted, so this proves nothing"; exit 1; }
+          mv .env .env.held
+          sudo systemctl restart --no-block broch-compose.service
+          sleep 20
+          mv .env.held .env
+          comes_back "on a retry"
+          [ "$(docker compose ps -aq broch)" = "$created_broch" ] \
+            || { echo "::error::the retry re-created Broch instead of starting it, which would kill a slow service"; exit 1; }
+          sudo journalctl -u broch-compose.service --no-pager | grep -q 'is missing a value' \
+            || { echo "::error::the unit's first attempt did not fail, so this proves nothing"; exit 1; }
+          # A failure before anything was re-created: Caddy and Broch are still running in the old namespace,
+          # so the retry must re-create them. A plain `up -d` would succeed and leave the site down.
+          docker compose restart netns
+          stays_down || { echo "::error::the site still answered after netns restarted alone, so this proves nothing"; exit 1; }
+          mv .env .env.held
+          sudo systemctl restart --no-block broch-compose.service
+          sleep 20
+          mv .env.held .env
+          comes_back "on a retry after netns restarted alone"
+
       - name: Diagnostics
         if: failure()
         run: |
@@ -167,10 +279,9 @@ jobs:
   # Drift guard: the Caddy DNS-01 per-provider tls fragment + propagation tuning
   # (resolvers / propagation_timeout / per-provider propagation_delay) and the provider env-key set
   # were once re-encoded four ways with no shared source; they are now single-sourced in
-  # docker-compose/caddy-tls/, consumed by compose tls.caddy, the bicep
-  # azure-vm loadTextContent select, the cloudformation aws-vm base64 embed, and the
-  # terraform/digitalocean templatefile. This guard keeps every target selecting the RIGHT fragment
-  # (plugin + credential env keys, incl. the two route53 variants) so a partial change can't drift
+  # docker-compose/caddy-tls/, consumed by compose tls.caddy, the bicep azure-vm
+  # loadTextContent select and the cloudformation aws-vm base64 embed. This guard keeps every
+  # target selecting the RIGHT fragment (plugin + credential env keys, incl. the two route53 variants) so a partial change can't drift
   # silently and fail cert issuance at a customer's first deploy (validate/build/the Cloudflare-only
   # boot-test don't exercise the other providers). Fast + cloud-free, so it runs on every PR.
   caddy-dns-sync:
@@ -187,10 +298,10 @@ jobs:
 
   # Render guard: in DnsAutoRecords=Auto (the DEFAULT) the appliances GENERATE
   # /opt/broch/dynamic-dns.caddy at boot via a provider-specific `printf` -- azure-vm cloud-init
-  # (6 arms) and aws-vm render-secrets.sh (3 arms). That block is imported by the Caddyfile's GLOBAL
-  # OPTIONS block, so a malformed arm (unbalanced brace, bad tab, typo'd sub-key) => Caddy can't parse
-  # global options => never starts => dead appliance on first deploy, with no CI catch. The deploy
-  # DNS smokes cover only Azure/Cloudflare + AWS/DigitalOcean (private, token-gated); check-caddy-dns-sync
+  # (4 arms) and aws-vm render-secrets.sh (1 arm; Route 53 gets native records). That block is imported
+  # by the Caddyfile's GLOBAL OPTIONS block, so a malformed arm (unbalanced brace, bad tab, typo'd
+  # sub-key) => Caddy can't parse global options => never starts => dead appliance on first deploy,
+  # with no CI catch. The deploy DNS smokes cover only the providers they run (private, token-gated); check-caddy-dns-sync
   # checks the WIRING, not the rendered syntax. This runs the EXACT printf for every arm and
   # `caddy adapt`s the result inside broch-caddy (which has caddy-dynamicdns + all libdns providers, so
   # adapt instantiates the provider module and rejects a bad sub-key). Cloud-free, token-free.
@@ -201,9 +312,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Public GHCR package -- `docker run` pulls it directly, unauthenticated (like the `boot`
-      # job's `docker compose up`, which pulls the same broch-caddy image).
+      # Public GHCR package -- `docker run` pulls it directly, unauthenticated. It is the image the
+      # compose template pins, the one the `boot` job's `docker compose up` pulls.
       - name: Render every dynamic_dns arm and caddy adapt it (broch-caddy image)
-        env:
-          BROCH_CADDY_IMAGE: ghcr.io/broch-io/broch-caddy:latest
-        run: python3 scripts/check-dynamic-dns-render.py
+        run: |
+          set -eu
+          BROCH_CADDY_IMAGE="$(sed -n '/^    image: ghcr\.io\/broch-io\/broch-caddy:/{s/^    image: //p;q;}' docker-compose/with-postgres/docker-compose.yml)"
+          test -n "$BROCH_CADDY_IMAGE"
+          export BROCH_CADDY_IMAGE
+          python3 scripts/check-dynamic-dns-render.py

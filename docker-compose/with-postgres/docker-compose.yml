@@ -1,7 +1,9 @@
 # Broch — production docker-compose with bundled Postgres + Caddy auto-TLS
 #
 # What this deploys
-#   - broch:     the Broch tunnel server (HTTP only, behind the proxy)
+#   - netns:     a do-nothing container that owns the network namespace caddy and broch
+#                share, and publishes ports 80 and 443
+#   - broch:     the Broch tunnel server (HTTP only, on loopback, behind the proxy)
 #   - postgres:  bundled Postgres 17 for broch's persistent state
 #   - caddy:     reverse proxy that handles TLS termination and HTTPS
 #                redirects. Uses DNS-01 challenge with Cloudflare to mint
@@ -11,63 +13,94 @@
 # Use this when: running Broch on a public-facing host (a VM with a real
 # DNS name) and you want managed TLS without configuring certs by hand.
 #
-# DNS provider: this example uses Cloudflare's DNS-01 API. For Azure DNS,
-# Route 53, Google Cloud DNS or DigitalOcean, switch the block in tls.caddy
-# and set that provider's credentials in .env — see the README.
+# DNS provider: this example uses Cloudflare's DNS-01 API. For Azure DNS or
+# Route 53, switch the block in tls.caddy and set that provider's credentials
+# in .env — see the README.
 
 services:
+  # Owns the network namespace caddy and broch share, and publishes the ports. It runs nothing, so it
+  # never restarts on its own: when caddy or broch crashes, restarts or is recreated, each rejoins it.
+  # After a host reboot, Docker Engine 29 or later waits up to 5 s for netns before it starts them;
+  # earlier engines do not wait and can leave caddy or broch stopped. Caddy reaches broch on
+  # localhost:8080, the loopback peer broch trusts as its proxy with no setting, and broch's port is
+  # reachable from nowhere else. Restart broch or caddy by name; never restart netns on its own, or
+  # the whole stack with `docker compose restart`: caddy and broch would keep the old, unplugged
+  # namespace. `docker compose up -d --force-recreate` puts that, and a missed reboot, right.
+  netns:
+    image: alpine:3.24
+    restart: unless-stopped
+    # A minimal init as PID 1, so a stop ends `sleep` at once instead of after 10 s.
+    init: true
+    command: ["sleep", "infinity"]
+    # It needs no privilege: Docker publishes the ports, and caddy binds them in its own process.
+    user: "65534:65534"
+    cap_drop: [ALL]
+    read_only: true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+
   broch:
     # Default is the public image, pinned to a concrete version (NOT :latest) so a
     # `docker compose pull` never silently rolls the box across an EF-migration boundary.
     # New releases of this template bump this default; override BROCH_VERSION=latest to float.
     # BROCH_IMAGE overrides the repo for a private mirror or a pre-release/beta image
     # (set the registry login in your .env / deploy if it's private).
-    image: ${BROCH_IMAGE:-ghcr.io/broch-io/broch}:${BROCH_VERSION:-1.36.0}
+    image: ${BROCH_IMAGE:-ghcr.io/broch-io/broch}:${BROCH_VERSION:-2.1.3}
     restart: unless-stopped
+    # In netns's network namespace: no ports or network of its own (see netns).
+    network_mode: service:netns
     depends_on:
+      netns:
+        condition: service_started
       postgres:
         condition: service_healthy
     environment:
-      ASPNETCORE_URLS: http://0.0.0.0:8080
+      # Loopback only: caddy shares this network namespace (see netns) and is broch's one client.
+      # Broch trusts a loopback proxy's X-Forwarded-For/-Proto by default, so no trusted-proxy
+      # setting is needed.
+      ASPNETCORE_URLS: http://localhost:8080
       API__WILDCARDHOSTNAME: ${BROCH_WILDCARD_HOSTNAME:?set BROCH_WILDCARD_HOSTNAME in .env}
       # The public IP broch advertises for auto-DNS: caddy-dynamicdns fetches it from broch and
-      # writes the apex+wildcard A records at it. Seeded at deploy (the VM's allocated IP), and
-      # admin-overridable at runtime in broch. Optional/empty for a plain docker-direct run.
+      # writes the apex+wildcard A records at it. Seeded at deploy (the VM's allocated IP).
+      # Optional/empty for a plain docker-direct run: broch then detects its egress IP by asking
+      # checkip.amazonaws.com, then api.ipify.org. Only Caddy's own fetch gets it (dynamic-dns.caddy).
       API__PUBLICIP: ${BROCH_PUBLIC_IP:-}
-      # Trusted-proxy CIDRs for X-Forwarded-For/-Proto: broch trusts only loopback by default
-      # (fail-closed), but Caddy reaches it from this stack's Docker network, so without this
-      # seed audit logs attribute every request to the proxy IP and the checkout return URL
-      # falls back to http. 172.16.0.0/12 covers Docker's default address pool; membership in
-      # this stack's network is the trust boundary (broch's port is not published to the host).
-      # Override if your Docker daemon uses custom address pools. First boot only — the value
-      # in Admin → Share Settings wins afterwards.
-      API__TRUSTEDPROXYCIDRS: ${BROCH_TRUSTED_PROXY_CIDRS:-172.16.0.0/12}
       BROCH_MASTER_KEY: ${BROCH_MASTER_KEY:?set BROCH_MASTER_KEY in .env, at least 32 bytes (openssl rand -base64 48)}
-      # Identity provider — part of the boot floor. The server starts without
-      # these, but no one can sign in (or finish setup) until they're set; a
-      # license is activated in-app (Admin → License), not here. See .env.example / README.
-      #
-      # Required for every provider:
-      AUTHENTICATION__PROVIDER: ${AUTHENTICATION__PROVIDER:-}
-      AUTHENTICATION__CLIENTID: ${AUTHENTICATION__CLIENTID:-}
-      AUTHENTICATION__CLIENTSECRET: ${AUTHENTICATION__CLIENTSECRET:-}
-      AUTHENTICATION__ADMINROLES: ${AUTHENTICATION__ADMINROLES:-}
-      # Provider-specific — set only what your provider needs:
-      #   Auth0 → DOMAIN + AUDIENCE · Okta → DOMAIN · AzureAd/Entra → TENANTID + INSTANCE · generic OIDC → AUTHORITY
-      AUTHENTICATION__DOMAIN: ${AUTHENTICATION__DOMAIN:-}
-      AUTHENTICATION__TENANTID: ${AUTHENTICATION__TENANTID:-}
-      AUTHENTICATION__INSTANCE: ${AUTHENTICATION__INSTANCE:-}
-      AUTHENTICATION__AUTHORITY: ${AUTHENTICATION__AUTHORITY:-}
-      AUTHENTICATION__AUDIENCE: ${AUTHENTICATION__AUDIENCE:-}
+      # Developer Access (optional; empty BROCH_ACCESS_DOMAIN leaves it off). Broch reads its Access
+      # domain only from here, never from the app.
+      # The certificate for *.<domain> comes from the access-cert service below, which copies the one
+      # Caddy issues into the access_cert volume; Broch re-reads the files while used after a renewal
+      # and never stores the certificate or its key.
+      API__ACCESSDOMAINNAME: ${BROCH_ACCESS_DOMAIN:-}
+      API__ACCESSCERTFILE: ${BROCH_ACCESS_DOMAIN:+/run/broch-access-cert/fullchain.pem}
+      API__ACCESSKEYFILE: ${BROCH_ACCESS_DOMAIN:+/run/broch-access-cert/privkey.pem}
+      # Sign-in is set up in the app. A fresh install starts in sign-in setup: the server writes
+      # a one-time setup token to /app/broch-setup-token (read it with
+      # `docker compose exec broch cat /app/broch-setup-token`), or uses BROCH_SETUP_TOKEN when
+      # .env sets one. A license is activated in-app (Admin → License), not here. See README.
+      BROCH_SETUP_TOKEN: ${BROCH_SETUP_TOKEN:-}
       DATABASE__PROVIDER: PostgreSQL
       ConnectionStrings__BrochConnection: Host=postgres;Database=${POSTGRES_DB:-brochdb};Username=${POSTGRES_USER:-broch};Password=${POSTGRES_PASSWORD}
-    # No host port mapping — only Caddy is reachable from outside the docker
-    # network. broch is reachable internally as `http://broch:8080`.
-    expose:
-      - "8080"
+    # The Access certificate and key, as the access-cert service writes them: group 10443, the key
+    # 0640. The group keeps them readable to broch without relying on it running as root.
+    group_add:
+      - "10443"
+    volumes:
+      - access_cert:/run/broch-access-cert:ro
+      # File logs, when the log file is turned on in the admin app (off by default): Broch writes
+      # them to /var/log/broch, a new JSON file each day and again at 256 MB, keeping at most 31 files
+      # and none older than 31 days, so about 8 GB. They go in the Compose volume `logs`, which Docker
+      # names `<project>_logs` (under /var/lib/docker/volumes; `<project>` is this directory's name
+      # unless COMPOSE_PROJECT_NAME is set); it keeps them across restarts and recreates. To keep
+      # them in a host directory instead, set BROCH_LOG_VOLUME in .env to its absolute path (the VM
+      # appliances use /var/log/broch on the OS disk). An image without the log file setting ignores it.
+      # SYNC: the same mount in every compose file.
+      - ${BROCH_LOG_VOLUME:-logs}:/var/log/broch
     healthcheck:
-      # bash /dev/tcp probe, not curl: broch images ≤1.23.0 ship no curl/wget
-      # (bash is present in the Debian-based aspnet image).
+      # bash /dev/tcp probe, not curl: the broch image ships no curl or wget
+      # (bash is present in its aspnet base image).
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8080 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
       interval: 30s
       timeout: 10s
@@ -99,17 +132,23 @@ services:
 
   caddy:
     # Caddy with the DNS-01 provider modules baked in — the stock caddy:2 image
-    # lacks them and broch needs DNS-01 for wildcard tunnel certs. The image is
-    # independent of broch source, so it is NOT pinned to BROCH_VERSION — always
-    # :latest (Trivy-scanned + weekly-refreshed for CVEs; there is no per-channel
-    # tag like broch-caddy:dev). Escape hatch for an unlisted DNS provider: comment
-    # out `image:` and uncomment the `build:` block to compile from Caddy.Dockerfile.
-    image: ghcr.io/broch-io/broch-caddy:latest
+    # lacks them and broch needs DNS-01 for wildcard tunnel certs. Pinned to the
+    # release line (X.Y) of BROCH_VERSION's default: each Broch release publishes
+    # broch-caddy:X.Y, which the weekly refresh rebuilds with security fixes while it
+    # is the newest released line, and :latest moves to each newer line, with its
+    # Caddy build. scripts/bump-broch-version.py moves this tag with BROCH_VERSION.
+    # Escape hatch for an unlisted DNS provider: comment out `image:` and uncomment
+    # the `build:` block to compile from Caddy.Dockerfile.
+    image: ghcr.io/broch-io/broch-caddy:2.1
     # build:
     #   context: .
     #   dockerfile: Caddy.Dockerfile
     restart: unless-stopped
+    # In netns's network namespace: no ports or network of its own (see netns).
+    network_mode: service:netns
     depends_on:
+      netns:
+        condition: service_started
       broch:
         condition: service_healthy
     environment:
@@ -119,8 +158,8 @@ services:
       # Caddy crash-looping on an empty `email` (no TLS, no automatic DNS records).
       CADDY_ACME_EMAIL: ${CADDY_ACME_EMAIL:?set CADDY_ACME_EMAIL in .env - Caddy needs a Let's Encrypt contact email}
       # DNS-01 credentials Caddy uses to issue the wildcard cert — set whichever your tls.caddy
-      # provider needs (the rest stay empty). Cert issuance only, NOT app sign-in (login is the
-      # AUTHENTICATION__* vars on the broch service). Full provider set, matching with-postgres-external
+      # provider needs (the rest stay empty). Cert issuance only, NOT app sign-in (sign-in is set
+      # up in the app). Full provider set, matching with-postgres-external
       # — the Azure VM appliance's Local-DB mode runs this compose and offers all of these providers.
       # SYNC: keep these provider keys the same as with-postgres-external/docker-compose.yml's (the
       # comments differ). scripts/check-caddy-dns-sync.py fails CI when the two key sets differ; a key
@@ -135,29 +174,140 @@ services:
       AZURE_DNS_CLIENT_SECRET: ${AZURE_DNS_CLIENT_SECRET:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      GCP_PROJECT: ${GCP_PROJECT:-}
-      GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-}
-      DO_AUTH_TOKEN: ${DO_AUTH_TOKEN:-}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"   # HTTP/3
+      # Developer Access: with a domain set, Caddy also issues *.<domain>, through tls.caddy's same
+      # DNS-01 credential (the domain must be in a zone that credential can edit). Nothing serves
+      # that name here: it resolves to 127.200.0.1 on developers' machines, where the broch CLI
+      # presents the certificate broch reads from the access-cert service.
+      BROCH_ACCESS_DOMAIN: ${BROCH_ACCESS_DOMAIN:-}
+    # Writes the Access site block the Caddyfile imports, then runs Caddy as the image does. The block
+    # is empty (no Access ACME) when BROCH_ACCESS_DOMAIN is empty or is not a domain name separate
+    # from BROCH_WILDCARD_HOSTNAME (two site blocks for one name would stop Caddy, and Share with it).
+    # SYNC: scripts/check-caddy-dns-sync.py keeps this script the same in every copy.
+    command:
+      - /bin/sh
+      - -c
+      - |
+        d=$$(printf '%s' "$${BROCH_ACCESS_DOMAIN:-}" | tr 'A-Z' 'a-z')
+        s=$$(printf '%s' "$${BROCH_WILDCARD_HOSTNAME:-}" | tr 'A-Z' 'a-z')
+        bad=
+        case "$$d" in
+          '') ;;
+          *[!a-z0-9.-]* | .* | *. | *..* | -* | *.-* | *-.* | *-) bad="is not a domain name of two or more labels" ;;
+          "$$s" | *".$$s") bad="must differ from BROCH_WILDCARD_HOSTNAME and sit neither under nor above it" ;;
+          *.*) case "$$s" in *".$$d") bad="must differ from BROCH_WILDCARD_HOSTNAME and sit neither under nor above it" ;; esac ;;
+          *) bad="is not a domain name of two or more labels" ;;
+        esac
+        # Broch's own cap: every <name>.<domain> stays a DNS name.
+        if [ -z "$$bad" ] && [ "$${#d}" -gt 189 ]; then bad="is longer than 189 characters, so some Access names under it would not be valid DNS names"; fi
+        # Broch also refuses an all-digit last label (an IP address, or a name no zone has).
+        if [ -z "$$bad" ] && [ -n "$$d" ]; then
+          case "$${d##*.}" in *[!0-9]*) ;; *) bad="ends in an all-digit label (an IP address?), which Broch refuses" ;; esac
+        fi
+        if [ -n "$$bad" ]; then
+          echo "BROCH_ACCESS_DOMAIN $$bad; not issuing an Access certificate" >&2
+          d=
+        fi
+        if [ -n "$$d" ]; then
+          printf '*.%s {\n\timport /etc/caddy/tls.caddy\n\tabort\n}\n' "$$d" > /etc/caddy/access.caddy
+        else
+          : > /etc/caddy/access.caddy
+        fi
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./tls.caddy:/etc/caddy/tls.caddy:ro
       # Automatic A-record management, imported by the Caddyfile's global block.
       # Empty (manual DNS) by default; the VM appliance regenerates it for DnsAutoRecords=Auto.
       - ./dynamic-dns.caddy:/etc/caddy/dynamic-dns.caddy:ro
-      # BYO-cert mode places the wildcard cert+key here and uses a Caddyfile that references them
-      # (auto-TLS deployments leave this empty). Required for certMode=Byo on the VM appliance.
-      - ./certs:/etc/caddy/certs:ro
       - caddy_data:/data            # persists issued certs across restarts
       - caddy_config:/config
+
+  # Developer Access certificate bridge. Caddy keeps the *.<BROCH_ACCESS_DOMAIN> certificate it
+  # issues in caddy_data, readable only by root; this copies the certificate and key into the
+  # access_cert volume (group 10443, key 0640) that broch mounts read-only, once a minute when they
+  # change: the key, then the chain, each replaced atomically (a pass that lands mid-renewal is put
+  # right by the next one). With BROCH_ACCESS_DOMAIN empty it copies nothing. It also copies nothing
+  # when BROCH_ACCESS_DOMAIN equals BROCH_WILDCARD_HOSTNAME or sits under or above it (the caddy
+  # service issues no Access certificate then): with an equal name its glob would match Caddy's
+  # Share wildcard certificate and copy the Share private key where broch's group can read it.
+  # When it declines BROCH_ACCESS_DOMAIN, or Caddy holds no certificate for it yet, it empties
+  # access_cert, so a pair an earlier configuration left there (the volume outlives the container)
+  # is never served for the new names.
+  # For a certificate of your own, use ../with-postgres-byo-cert/ instead.
+  # SYNC: scripts/check-caddy-dns-sync.py keeps this script the same in every copy.
+  access-cert:
+    # The Caddy image, for its shell: nothing else is pulled.
+    image: ghcr.io/broch-io/broch-caddy:2.1
+    restart: unless-stopped
+    # A minimal init as PID 1, so a stop or recreate ends the shell at once instead of after 10 s.
+    init: true
+    environment:
+      BROCH_ACCESS_DOMAIN: ${BROCH_ACCESS_DOMAIN:-}
+      BROCH_WILDCARD_HOSTNAME: ${BROCH_WILDCARD_HOSTNAME}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        d=$$(printf '%s' "$${BROCH_ACCESS_DOMAIN:-}" | tr 'A-Z' 'a-z')
+        s=$$(printf '%s' "$${BROCH_WILDCARD_HOSTNAME:-}" | tr 'A-Z' 'a-z')
+        case "$$d" in
+          '')
+            echo "access-cert: BROCH_ACCESS_DOMAIN is empty, so Developer Access is off; nothing to copy"
+            rm -f /out/privkey.pem /out/fullchain.pem /out/.privkey.tmp /out/.fullchain.tmp
+            exec sleep 2147483647 ;;
+          *[!a-z0-9.-]* | .* | *. | *..* | -* | *.-* | *-.* | *-)
+            echo "access-cert: BROCH_ACCESS_DOMAIN is not a domain name; nothing to copy" >&2
+            rm -f /out/privkey.pem /out/fullchain.pem /out/.privkey.tmp /out/.fullchain.tmp
+            exec sleep 2147483647 ;;
+          "$$s" | *".$$s")
+            echo "access-cert: BROCH_ACCESS_DOMAIN must differ from BROCH_WILDCARD_HOSTNAME and sit neither under nor above it; nothing to copy" >&2
+            rm -f /out/privkey.pem /out/fullchain.pem /out/.privkey.tmp /out/.fullchain.tmp
+            exec sleep 2147483647 ;;
+        esac
+        case "$$s" in
+          *".$$d")
+            echo "access-cert: BROCH_ACCESS_DOMAIN must differ from BROCH_WILDCARD_HOSTNAME and sit neither under nor above it; nothing to copy" >&2
+            rm -f /out/privkey.pem /out/fullchain.pem /out/.privkey.tmp /out/.fullchain.tmp
+            exec sleep 2147483647 ;;
+        esac
+        umask 077
+        chgrp 10443 /out && chmod 0750 /out
+        state=
+        while :; do
+          crt=$$(ls -t /caddy-data/caddy/certificates/*/"wildcard_.$$d"/"wildcard_.$$d".crt 2>/dev/null | head -n 1)
+          key=$${crt%.crt}.key
+          if [ -n "$$crt" ] && [ -s "$$crt" ] && [ -s "$$key" ]; then
+            if ! cmp -s "$$crt" /out/fullchain.pem || ! cmp -s "$$key" /out/privkey.pem; then
+              if cp "$$key" /out/.privkey.tmp && cp "$$crt" /out/.fullchain.tmp \
+                && chgrp 10443 /out/.privkey.tmp /out/.fullchain.tmp \
+                && chmod 0640 /out/.privkey.tmp && chmod 0644 /out/.fullchain.tmp \
+                && mv -f /out/.privkey.tmp /out/privkey.pem && mv -f /out/.fullchain.tmp /out/fullchain.pem; then
+                echo "access-cert: installed the certificate for *.$$d from Caddy"; state=installed
+              else
+                echo "access-cert: could not install the certificate for *.$$d; retrying in a minute" >&2
+              fi
+            fi
+          else
+            # With no .crt for *.<domain> in Caddy's store the pair may not be this domain's: remove it.
+            # A .crt Caddy is still writing (it or its key empty) keeps the pair.
+            [ -n "$$crt" ] || rm -f /out/privkey.pem /out/fullchain.pem /out/.privkey.tmp /out/.fullchain.tmp
+            if [ "$$state" != waiting ]; then
+              echo "access-cert: waiting for the certificate for *.$$d (Caddy issues it unless its log says it is not issuing one or its ACME order fails)"
+              state=waiting
+            fi
+          fi
+          sleep 60
+        done
+    volumes:
+      - caddy_data:/caddy-data:ro
+      - access_cert:/out
 
 volumes:
   postgres_data:
   caddy_data:
   caddy_config:
+  access_cert:
+  logs:
 
 # `networks:` block intentionally omitted — compose creates a default network
 # per project (named `<project>-default`), which auto-namespaces against any
