@@ -23,14 +23,14 @@ Metadata:
       - Label: { default: "Start here - domain and encryption" }
         Parameters: [DnsZone, ShareSubdomain, BrochMasterKey]
       - Label: { default: "DNS and HTTPS - choose how they work" }
-        Parameters: [DnsProvider, DnsSubzone, DnsAutoRecords, AcmeEmail]
-      - Label: { default: "Route 53 - fill in if you selected Route 53 (blank with DnsSubzone=Create)" }
+        Parameters: [DnsProvider, DnsAutoRecords, AcmeEmail]
+      - Label: { default: "Route 53 - fill in if you selected Route 53" }
         Parameters: [HostedZoneId]
       - Label: { default: "Cloudflare - only if you selected Cloudflare" }
         Parameters: [CloudflareApiToken]
-      - Label: { default: "Delegated DNS zone - advanced" }
+      - Label: { default: "DNS zone - advanced" }
         Parameters: [DnsZoneName]
-      - Label: { default: "Developer Access - optional" }
+      - Label: { default: "Developer Access - required" }
         Parameters: [AccessSubdomain]
       - Label: { default: "Database - choose one mode" }
         Parameters: [DatabaseMode]
@@ -55,13 +55,12 @@ Metadata:
       ShareSubdomain: { default: "Broch subdomain (default: broch)" }
       BrochMasterKey: { default: "Broch master key (new database: leave blank; reused database or update: enter or keep the existing key)" }
       DnsProvider: { default: "Who manages DNS for your domain?" }
-      DnsSubzone: { default: "Create a Route 53 zone for the Broch subdomain? (you delegate it with NS records)" }
       DnsAutoRecords: { default: "Create DNS records automatically?" }
       AcmeEmail: { default: "Let's Encrypt email (required)" }
       HostedZoneId: { default: "Route 53 hosted zone ID" }
-      DnsZoneName: { default: "Delegated DNS zone (advanced; usually blank)" }
+      DnsZoneName: { default: "DNS zone, if not the domain above (advanced; usually blank)" }
       CloudflareApiToken: { default: "Cloudflare API token" }
-      AccessSubdomain: { default: "Developer Access subdomain (blank: Access off)" }
+      AccessSubdomain: { default: "Developer Access subdomain (required; fixed at install)" }
       DatabaseMode: { default: "Where should PostgreSQL run?" }
       DbSubnetIds: { default: "RDS subnets in two or more Availability Zones" }
       DbInstanceClass: { default: "RDS instance size" }
@@ -107,9 +106,9 @@ Parameters:
       cannot decrypt the old data (a Local snapshot restore refuses a blank key). Updating a stack:
       keep the existing value (console: Use existing value; update-stack and change sets:
       UsePreviousValue=true). If you supplied the key, leaving it out or clearing it replaces it, and
-      the next rebuilt instance cannot decrypt the data. Under a wrong key Broch keeps what it cannot
-      read and starts unconfigured; with the right key it uses that data again. Fix the key rather
-      than setting Broch up again: an admin's change under the wrong key replaces what it kept.
+      the next rebuilt instance cannot decrypt the data. From Broch 2.2.0, under a wrong key Broch
+      changes nothing and shows only a message that the master key does not match the database,
+      until it starts with the right key.
     AllowedPattern: "^$|^[^'\\r\\n]{31,}[^'\\r\\n\\\\]$"
     ConstraintDescription: >-
       must be empty (to generate a key) or at least 32 characters, with no single quote or line
@@ -143,50 +142,52 @@ Parameters:
     AllowedPattern: "^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
     ConstraintDescription: must be a DNS subdomain of at most 63 characters using letters, digits, dots, and hyphens only (Broch does not run at the domain itself).
   DnsZoneName:
-    # Advanced. The zone that auto-DNS WRITES the apex/wildcard A records into, for the DELEGATED case
-    # where the DNS zone that owns the records is a subdomain of DnsZone (e.g. DnsZone=example.com for
-    # the URLs, but share.example.com is its own delegated zone). Empty (the common case) makes the
-    # render fall back to DnsZone, so existing deploys are unchanged. Only the token-provider
+    # Advanced. The zone that auto-DNS WRITES the apex/wildcard A records into, when the DNS zone that
+    # owns the records is an ancestor of DnsZone (e.g. DnsZone=corp.example.com, but the zone is
+    # example.com). It must hold BOTH the Share host and the Access domain: a zone delegated for the
+    # Share subdomain alone stops first boot. Empty (the common case) makes the render fall back to
+    # DnsZone. Only the token-provider
     # (Cloudflare) caddy-dynamicdns path reads this; the Route53 native RecordSet path resolves its
-    # zone from HostedZoneId (or DnsSubzone=Create's zone) and ignores it. render-secrets.sh
+    # zone from HostedZoneId and ignores it. render-secrets.sh
     # interpolates this into a single-quoted shell literal inside Fn::Sub, so the same "$"- and
     # "'"-free charset as DnsZone/ShareSubdomain applies (the AllowedPattern enforces it).
     Type: String
     Default: ""
-    Description: Advanced. Leave blank unless your selected non-Route 53 provider manages Broch records in a delegated DNS zone that differs from the domain above. Route 53 ignores this field; leave it blank with DnsSubzone=Create.
+    Description: Advanced. Leave blank unless your selected non-Route 53 provider manages Broch records in a DNS zone that is an ancestor of the domain above (for example the zone is example.com and the domain is corp.example.com). The zone must hold both the Broch host and the Access names (<AccessSubdomain>.<domain>); a zone delegated for the Broch host alone stops first boot. Route 53 ignores this field.
     AllowedPattern: "^$|^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$"
-    ConstraintDescription: must be empty or a valid domain name, e.g. share.example.com.
+    ConstraintDescription: must be empty or a valid domain name, e.g. example.com.
   HostedZoneId:
     # Plain String (not AWS::Route53::HostedZone::Id) so it can be empty for the non-Route53
     # providers -- an AWS-specific type validates the "" default unconditionally and would break
-    # them. Required only for DnsProvider=Route53 with DnsSubzone=Existing (the Route53RequiresHostedZone
-    # Rule); blank with DnsSubzone=Create (SubzoneRequirements), where the stack's own zone replaces it.
+    # them. Required for DnsProvider=Route53 (the Route53RequiresHostedZone Rule).
     Type: String
     Default: ""
-    Description: Required when DNS provider is Route 53 and DnsSubzone is Existing. In the Route 53 console, open the hosted zone for your domain and copy its hosted zone ID. Leave blank for other providers and for DnsSubzone=Create.
-  # ── Developer Access (optional) ─────────────────────────────────────────────
+    Description: Required when DNS provider is Route 53. In the Route 53 console, open the hosted zone for your domain and copy its hosted zone ID. The zone must hold both the Broch host and the Access names (<AccessSubdomain>.<DnsZone>). Leave blank for other providers.
+  # ── Developer Access (required at install) ──────────────────────────────────
   # The Access domain is COMPOSED like the share host (<AccessSubdomain>.<DnsZone>), so it is in the
   # base zone. Caddy issues its *.<Access domain> certificate by DNS-01 with the same credential, so
   # that credential must control the base zone: a delegated Share-only zone (DnsZoneName, or a
   # Route 53 HostedZoneId for the Share host only) cannot run Access on this VM (render-secrets.sh
-  # refuses it at boot; use Compose with-postgres-byo-cert or a zone that holds both names). Empty
-  # (the default) leaves Access off. The Rules refuse an equal subdomain; render-secrets.sh refuses one
-  # under or above ShareSubdomain at boot (Rules have no suffix test). Same "$"- and "'"-free charset as
+  # refuses it at boot; use Compose with-postgres-byo-cert or a zone that holds both names). It is
+  # required (default "access") because the app cannot change it afterwards: Broch reads the domain from
+  # the deployment at start and never stores it, so it is chosen at install and never blank (the
+  # AllowedPattern refuses an empty value). The Rules refuse an equal subdomain; render-secrets.sh refuses one under or above
+  # ShareSubdomain at boot (Rules have no suffix test). Same "$"- and "'"-free charset as
   # ShareSubdomain: it is Fn::Sub'd into single-quoted shell literals.
   AccessSubdomain:
     Type: String
-    Default: ""
+    Default: "access"
     Description: >-
-      Optional. Developer Access names endpoints under <subdomain>.<your domain>, for example access
-      gives db.access.example.com. Leave blank to keep Access off. It must differ from the Broch
-      subdomain and sit neither under nor above it. Create
-      the DNS record *.access.example.com A 127.200.0.1 yourself (the AccessDnsHint output names it):
-      it resolves to each developer's own machine, never to this instance. The stack issues the
-      *.access.example.com certificate with your DNS provider, so the DNS credential must manage
-      the domain above (not only a delegated Broch zone). Broch reads the domain only from the
-      deployment, never from the app; the README says how to change it on a running instance.
-    AllowedPattern: "^$|^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
-    ConstraintDescription: must be empty (Access off) or a DNS subdomain using letters, digits, dots, and hyphens only.
+      Required. Developer Access names endpoints under <subdomain>.<your domain>, for example access
+      gives db.access.example.com. It is chosen at install and cannot be changed afterwards from the
+      app, so choose it now. It must differ from the Broch subdomain and sit neither under nor above it.
+      The record *.access.example.com A 127.200.0.1 is created by this stack when DnsProvider is Route53
+      and DnsAutoRecords is Auto; otherwise create it yourself (the AccessDnsHint output names it). It
+      resolves to each developer's own machine, never to this instance. The stack issues the
+      *.access.example.com certificate with your DNS provider, so the DNS credential must manage the
+      domain above (not only a delegated Broch zone).
+    AllowedPattern: "^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+    ConstraintDescription: must be a DNS subdomain using letters, digits, dots, and hyphens only (required, never blank).
   AcmeEmail:
     Type: String
     Description: Required. Contact email for the Let's Encrypt account that issues and renews your certificates.
@@ -201,26 +202,7 @@ Parameters:
     Type: String
     AllowedValues: [Route53, Cloudflare]
     Default: Route53
-    Description: Select the service that manages your domain. Route53 is the default and needs a hosted zone ID below (or DnsSubzone=Create); Cloudflare needs an API token. Broch uses it to issue and renew its HTTPS certificates.
-  # Subzone delegation. Create: the stack creates a public Route 53 hosted zone for the Broch host
-  # (<ShareSubdomain>.<DnsZone>), scopes the instance role's DNS-01 policy to it, puts the A records in
-  # it, and outputs its name servers for the customer to add as NS records at their parent zone. No
-  # token or access to the parent zone is needed. The zone is the stack's: deleting the stack deletes
-  # it (a new stack gets new name servers), and changing ShareSubdomain or DnsZone replaces it. The
-  # Access domain (<AccessSubdomain>.<DnsZone>) is outside that zone, so the Rules refuse Access here.
-  # Existing (the default) is the behaviour before this option: no zone, HostedZoneId names yours.
-  DnsSubzone:
-    Type: String
-    AllowedValues: [Existing, Create]
-    Default: Existing
-    Description: >-
-      Existing (default) uses a DNS zone you already have. Create makes a new Route 53 hosted zone for
-      the Broch subdomain only (for example broch.example.com) and outputs its four name servers; add
-      them as NS records for that subdomain at your DNS provider. Broch then needs no token or access
-      to your domain's zone. Needs DNS provider Route53, a Broch subdomain, a blank hosted zone ID and
-      Developer Access off. Choose it on the first deploy; switching a running stack takes Broch off
-      the air until DNS is redone (README). Deleting the stack deletes the zone; remove the NS records
-      first.
+    Description: Select the service that manages your domain. Route53 is the default and needs a hosted zone ID below; Cloudflare needs an API token. Broch uses it to issue and renew its HTTPS certificates.
   DnsAutoRecords:
     Type: String
     AllowedValues: [Auto, Manual]
@@ -471,15 +453,11 @@ Conditions:
   CreateElasticIp: !Equals [!Ref ElasticIpAllocationId, ""]
   # Empty BrochMasterKey => MasterKeySecret generates the key; set => it stores the supplied value.
   HasMasterKey: !Not [!Equals [!Ref BrochMasterKey, ""]]
-  # Developer Access: on when AccessSubdomain is set; Caddy then issues its certificate.
-  HasAccessSubdomain: !Not [!Equals [!Ref AccessSubdomain, ""]]
   # Route 53 is the only provider the STACK manages DNS resources for (native apex/wildcard
   # RecordSets and the instance-role DNS-01 policy). The token-based providers run on a domain
   # hosted OFF Route 53, so those resources are skipped; their A records come from caddy-dynamicdns
   # on the instance (DnsAutoRecords=Auto) or from the customer (Manual).
   IsRoute53: !Equals [!Ref DnsProvider, Route53]
-  # Subzone delegation: the stack creates and owns the Broch host's Route 53 zone.
-  CreatesSubzone: !Equals [!Ref DnsSubzone, Create]
   # The native apex/wildcard A records are created only when Route 53 owns the domain AND the
   # operator wants the appliance to manage records (DnsAutoRecords=Auto). DnsAutoRecords=Manual
   # skips them so the operator owns the records -- required when an ALB / reverse proxy / NAT fronts
@@ -504,26 +482,10 @@ Rules:
       - Assert: !Not [!Equals [!Ref CloudflareApiToken, ""]]
         AssertDescription: CloudflareApiToken is required when DnsProvider=Cloudflare (Caddy's DNS-01 has no credential otherwise).
   Route53RequiresHostedZone:
-    RuleCondition: !And
-      - !Equals [!Ref DnsProvider, Route53]
-      - !Equals [!Ref DnsSubzone, Existing]
+    RuleCondition: !Equals [!Ref DnsProvider, Route53]
     Assertions:
       - Assert: !Not [!Equals [!Ref HostedZoneId, ""]]
-        AssertDescription: Enter the hosted zone ID whenever the DNS provider is Route53 and DnsSubzone is Existing. Leave it blank for other DNS providers.
-  # The created zone is <ShareSubdomain>.<DnsZone>; the instance role issues
-  # its certificate, so Route 53 is the provider; and it replaces HostedZoneId. The Access domain sits
-  # beside the Broch host, outside the zone, so the one credential could not issue its certificate.
-  SubzoneRequirements:
-    RuleCondition: !Equals [!Ref DnsSubzone, Create]
-    Assertions:
-      - Assert: !Equals [!Ref DnsProvider, Route53]
-        AssertDescription: DnsSubzone=Create needs DnsProvider=Route53 (the stack creates a Route 53 zone and the instance role issues the certificate in it).
-      - Assert: !Equals [!Ref HostedZoneId, ""]
-        AssertDescription: Leave HostedZoneId blank with DnsSubzone=Create - the stack uses the zone it creates.
-      - Assert: !Equals [!Ref DnsZoneName, ""]
-        AssertDescription: Leave DnsZoneName blank with DnsSubzone=Create - the stack writes into the zone it creates.
-      - Assert: !Equals [!Ref AccessSubdomain, ""]
-        AssertDescription: Leave AccessSubdomain blank with DnsSubzone=Create - the Access domain is outside the created zone, so its certificate cannot be issued there. Use DnsSubzone=Existing with a zone that holds both names.
+        AssertDescription: Enter the hosted zone ID whenever the DNS provider is Route53. Leave it blank for other DNS providers.
   NewServerRequiresSubnets:
     RuleCondition: !Equals [!Ref DatabaseMode, NewServer]
     Assertions:
@@ -538,7 +500,6 @@ Rules:
   # Developer Access must not share names with Broch's own host. Rules have no suffix test, so the
   # under/above cases (and a difference only in letter case) are refused by render-secrets.sh at boot.
   AccessSubdomainNeedsSeparateShareHost:
-    RuleCondition: !Not [!Equals [!Ref AccessSubdomain, ""]]
     Assertions:
       - Assert: !Not [!Equals [!Ref AccessSubdomain, !Ref ShareSubdomain]]
         AssertDescription: AccessSubdomain must differ from ShareSubdomain and sit neither under nor above it (Share and Access would claim the same names).
@@ -1050,10 +1011,7 @@ Resources:
                 # instance can't enumerate or read record sets in other zones on a shared account.
                 - Effect: Allow
                   Action: [route53:ChangeResourceRecordSets, route53:ListResourceRecordSets, route53:GetHostedZone]
-                  # With DnsSubzone=Create, the zone the stack created; never the customer's parent zone.
-                  Resource: !Sub
-                    - "arn:aws:route53:::hostedzone/${ZoneId}"
-                    - ZoneId: !If [CreatesSubzone, !Ref BrochSubzone, !Ref HostedZoneId]
+                  Resource: !Sub "arn:aws:route53:::hostedzone/${HostedZoneId}"
                 # ListHostedZones(ByName) and GetChange don't support resource-level scoping in
                 # Route 53 (account-wide by design); they expose only zone names/ids and change
                 # status, not record contents.
@@ -1295,26 +1253,6 @@ Resources:
       AllocationId: !If [CreateElasticIp, !GetAtt ElasticIp.AllocationId, !Ref ElasticIpAllocationId]
       InstanceId: !GetAtt InstanceRunningGate.InstanceId
 
-  # DnsSubzone=Create: the Broch host's own public zone. The customer delegates it from the parent
-  # zone with the NS records in the SubzoneNameServers output. Deleted with the stack, and replaced
-  # when ShareSubdomain or DnsZone changes (the default policies, written out). With Auto it holds the
-  # stack's A records and Caddy's short-lived TXT challenges; with Manual, the operator's A records,
-  # which they must delete first (Route 53 refuses to delete a zone with records: HostedZoneNotEmpty).
-  # Once the zone is gone, the parent's NS records for it dangle and must be removed: a dangling
-  # delegation to a cloud DNS service can be taken over (README, "A Route 53 zone for Broch only").
-  BrochSubzone:
-    Type: AWS::Route53::HostedZone
-    Condition: CreatesSubzone
-    DeletionPolicy: Delete
-    UpdateReplacePolicy: Delete
-    Properties:
-      Name: !Sub "${ShareSubdomain}.${DnsZone}"
-      HostedZoneConfig:
-        # Route 53 caps the comment at 256 characters; a stack name is at most 128.
-        Comment: !Sub "Broch subzone for stack ${AWS::StackName}; delegate it with NS records."
-      HostedZoneTags:
-        - { Key: "broch:stack", Value: !Ref AWS::StackName }
-
   # apex + wildcard A records: only when Route 53 owns the domain AND DnsAutoRecords=Auto.
   # Cloudflare hosts its own zone -- its A records come from caddy-dynamicdns (Auto) or the
   # customer (Manual). DnsAutoRecords=Manual skips these even on Route 53, so an operator
@@ -1323,7 +1261,7 @@ Resources:
     Type: AWS::Route53::RecordSet
     Condition: IsRoute53AutoRecords
     Properties:
-      HostedZoneId: !If [CreatesSubzone, !Ref BrochSubzone, !Ref HostedZoneId]
+      HostedZoneId: !Ref HostedZoneId
       Name: !Sub "${ShareSubdomain}.${DnsZone}."
       Type: A
       TTL: "60"
@@ -1333,11 +1271,26 @@ Resources:
     Type: AWS::Route53::RecordSet
     Condition: IsRoute53AutoRecords
     Properties:
-      HostedZoneId: !If [CreatesSubzone, !Ref BrochSubzone, !Ref HostedZoneId]
+      HostedZoneId: !Ref HostedZoneId
       Name: !Sub "*.${ShareSubdomain}.${DnsZone}."
       Type: A
       TTL: "60"
       ResourceRecords: [!If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]]
+
+  # Developer Access's record: *.<AccessSubdomain>.<DnsZone> A 127.200.0.1, the loopback address the
+  # broch CLI listens on at each developer's machine, so it never points at this instance. Written
+  # only where the stack writes DNS (Route 53, DnsAutoRecords=Auto) into HostedZoneId, which must be the
+  # base zone holding the Access name (a Share-only zone makes Route 53 refuse the record and the stack
+  # fails). Cloudflare and DnsAutoRecords=Manual get the record in AccessDnsHint instead.
+  AccessRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: IsRoute53AutoRecords
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "*.${AccessSubdomain}.${DnsZone}."
+      Type: A
+      TTL: "300"
+      ResourceRecords: ["127.200.0.1"]
 
   # ── The instance ────────────────────────────────────────────────────────────
   # False positive: MetadataOptions below requires IMDSv2 (HttpTokens: required); trivy doesn't read it here.
@@ -1635,7 +1588,7 @@ Resources:
                     # gets native apex+wildcard A records from the stack's AWS::Route53::RecordSet resources,
                     # so dynamic_dns would double-manage them. Always writes the file (empty when skipped)
                     # because the Caddyfile's global block imports it. The write zone is DnsZone normally, or
-                    # the DELEGATED DnsZoneName when the host lives on a subdomain that is its own zone; the
+                    # the explicit DnsZoneName when the zone is not DnsZone itself; the
                     # record labels are the host RELATIVE to that write zone (mirrors the azure-vm cloud-init).
                     # The suffix-strip needs shell brace expansion, which collides with Fn::Sub's dollar-brace,
                     # so those expansions are written with the Fn::Sub bang-escape (which renders back to a
@@ -1653,8 +1606,8 @@ Resources:
                         # The public host tls.caddy serves / the URLs use, composed from DnsZone + share subdomain
                         # (never empty: its AllowedPattern refuses a blank ShareSubdomain).
                         host="$sub.$zone"
-                        # The zone auto-DNS WRITES into: DnsZone normally, but for a DELEGATED subdomain the real
-                        # zone is a subdomain of DnsZone -- passed explicitly as DnsZoneName so we neither assume
+                        # The zone auto-DNS WRITES into: DnsZone normally, but when the real zone is not DnsZone
+                        # itself it is passed explicitly as DnsZoneName so we neither assume
                         # nor need a runtime SOA lookup. Resolves to the SAME zone the ACME/tls path uses, so a
                         # valid cert can no longer coexist with an A-record write that 404s. The dollar-brace-bang
                         # forms below are Fn::Sub ESCAPES: CloudFormation renders each back to a plain dollar-brace
@@ -1698,20 +1651,22 @@ Resources:
                       case "$a" in "$s"|*".$s") fatal "AccessSubdomain '$a' must differ from ShareSubdomain '$s' and sit neither under nor above it" ;; esac
                       case "$s" in *".$a") fatal "AccessSubdomain '$a' must differ from ShareSubdomain '$s' and sit neither under nor above it" ;; esac
                       access_host="$a.$(printf '%s' '${DnsZone}' | tr 'A-Z' 'a-z')"
+                      share_host="$s.$(printf '%s' '${DnsZone}' | tr 'A-Z' 'a-z')"
                       # Broch's own cap, checked here so the boot fails with this message: 253 less a 63-character
                       # endpoint name and its dot, so every <name>.<access host> is a DNS name.
                       [ "${!#access_host}" -le 189 ] || fatal "the Access domain $access_host is longer than 189 characters, so some Access names under it would not be valid DNS names"
                       # Caddy issues the Access certificate by DNS-01 with the one DNS credential, so its zone
-                      # must hold the Access domain too. A delegated Share-only zone cannot run Access here.
+                      # must hold the Access domain too, and the Share host as well. A delegated zone that holds
+                      # only one of them cannot run Access here.
                       if [ "${DnsProvider}" != "Route53" ] && [ -n '${DnsZoneName}' ]; then
                         access_zone=$(printf '%s' '${DnsZoneName}' | tr 'A-Z' 'a-z')
-                        if [ "$access_host" != "$access_zone" ] && [ "${!access_host%.$access_zone}" = "$access_host" ]; then
-                          fatal "DnsZoneName does not contain the Access domain, so Caddy cannot issue its certificate; use a zone that holds both the Share and Access names, or leave AccessSubdomain blank (for your own Access certificate, deploy Docker Compose with-postgres-byo-cert)"
+                        if [ "${!access_host%.$access_zone}" = "$access_host" ] || [ "${!share_host%.$access_zone}" = "$share_host" ]; then
+                          fatal "DnsZoneName must hold both the Share host and the Access domain, so Caddy can issue both certificates; use a zone that holds both names (for your own Access certificate, deploy Docker Compose with-postgres-byo-cert)"
                         fi
                       fi
                       if [ "${DnsProvider}" = "Route53" ]; then
-                        # HostedZoneId can identify a delegated Share zone even when DnsZoneName
-                        # is blank. Check its actual authority without granting writes elsewhere. A read
+                        # HostedZoneId can identify a zone that holds only one of the two names even when
+                        # DnsZoneName is blank. Check its actual authority without granting writes elsewhere. A read
                         # that keeps failing (throttling, a role not yet usable) gives no verdict, so it
                         # warns and leaves Caddy to try the order instead of stopping Share's first boot.
                         zone_read=
@@ -1720,11 +1675,11 @@ Resources:
                           sleep 5
                         done
                         if [ -z "$zone_read" ]; then
-                          echo "WARN - could not read Route53 zone ${HostedZoneId} to check that it contains the Access domain; Caddy still tries to issue the Access certificate" >&2
+                          echo "WARN - could not read Route53 zone ${HostedZoneId} to check that it contains the Share host and the Access domain; Caddy still tries to issue the certificates" >&2
                         else
                           access_zone=$(printf '%s' "$access_zone" | tr 'A-Z' 'a-z' | sed 's/\.$//')
-                          if [ "$access_host" != "$access_zone" ] && [ "${!access_host%.$access_zone}" = "$access_host" ]; then
-                            fatal "HostedZoneId does not contain the Access domain, so Caddy cannot issue its certificate; select a hosted zone that holds both the Share and Access names, or leave AccessSubdomain blank (for your own Access certificate, deploy Docker Compose with-postgres-byo-cert)"
+                          if [ "${!access_host%.$access_zone}" = "$access_host" ] || [ "${!share_host%.$access_zone}" = "$share_host" ]; then
+                            fatal "HostedZoneId must hold both the Share host and the Access domain, so Caddy can issue both certificates; select a hosted zone that holds both names (for your own Access certificate, deploy Docker Compose with-postgres-byo-cert)"
                           fi
                         fi
                       fi
@@ -1973,7 +1928,7 @@ Resources:
                     BROCH_IMAGE=${BrochImage}
                     BROCH_LOG_VOLUME=/var/log/broch
                     BROCH_WILDCARD_HOSTNAME='${WildcardHostname}'
-                    # Developer Access domain (empty = off): compose fans it out to Caddy, access-cert and
+                    # Developer Access domain (required): compose fans it out to Caddy, access-cert and
                     # broch; Caddy issues its certificate and access-cert copies it for broch.
                     BROCH_ACCESS_DOMAIN='${AccessDomain}'
                     # Seed for broch's public-IP setting (compose maps it to API__PUBLICIP): this stack's
@@ -2166,8 +2121,8 @@ Resources:
               # The ONE public hostname, composed from the zone + share subdomain (never the apex).
               # Fanned out to Caddy + broch via BROCH_WILDCARD_HOSTNAME in .env.
               WildcardHostname: !Sub "${ShareSubdomain}.${DnsZone}"
-              # Developer Access domain, composed the same way (in the same zone); empty leaves Access off.
-              AccessDomain: !If [HasAccessSubdomain, !Sub "${AccessSubdomain}.${DnsZone}", ""]
+              # Developer Access domain, composed the same way (in the same zone).
+              AccessDomain: !Sub "${AccessSubdomain}.${DnsZone}"
 
 Outputs:
   SetupUrl:
@@ -2187,42 +2142,18 @@ Outputs:
     Value: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
   DnsHint:
     Description: The apex + wildcard A records to create when you own the records (DnsAutoRecords=Manual). No-op when DnsAutoRecords=Auto creates them for you.
-    Value: !If
-      # The created zone hides any record for the host at the parent, so Manual records go in it.
-      # With Auto, the stack owns (and deletes) the records in it: nothing to create.
-      - CreatesSubzone
-      - !If
-        - IsRoute53AutoRecords
-        - !Sub "DnsAutoRecords=Auto: the stack creates the A records ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} in the zone it created, and deletes them with it; there are none to create."
-        - !Sub
-          - "Create A records in the Route 53 zone this stack created, ${ShareSubdomain}.${DnsZone} (not in ${DnsZone}): ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} -> ${Addr}. Delete them before deleting the stack: Route 53 does not delete a zone that still has records."
-          - Addr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
-      - !Sub
-        - "Create A records: ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} -> ${Addr} (DNS-only / grey-cloud on Cloudflare)"
-        - Addr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
-  SubzoneNameServers:
-    Condition: CreatesSubzone
-    Description: DnsSubzone=Create - the created zone's four name servers. Add each as an NS record for the Broch subdomain at your domain's DNS provider.
-    Value: !Join [",", !GetAtt BrochSubzone.NameServers]
-  SubzoneDelegationHint:
-    Condition: CreatesSubzone
-    Description: DnsSubzone=Create - the delegation to add, and what happens until it resolves.
     Value: !Sub
-      - "At the DNS provider for ${DnsZone}, add NS records for ${ShareSubdomain}.${DnsZone} with these values: ${Ns}. Broch's certificate is issued once the delegation resolves; Caddy retries with a growing wait, so restart Caddy after adding them (README). Before deleting this stack, remove these NS records: a delegation to a deleted zone can be taken over."
-      - Ns: !Join [", ", !GetAtt BrochSubzone.NameServers]
+      - "Create A records: ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} -> ${Addr} (DNS-only / grey-cloud on Cloudflare)"
+      - Addr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
   AccessDnsHint:
-    Description: Developer Access's loopback record, which you create yourself (it never points at this instance).
+    Description: Developer Access's loopback record, saying whether this stack created it or what to create (it never points at this instance).
     Value: !If
-      - HasAccessSubdomain
-      - !Sub "Developer Access: create *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer's own machine; the stack does not create it."
-      - "Developer Access is off (AccessSubdomain is empty)."
+      - IsRoute53AutoRecords
+      - !Sub "Developer Access: this stack created *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 in your Route 53 hosted zone. It resolves to each developer's own machine; there is nothing to create."
+      - !Sub "Developer Access: create *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer's own machine; the stack does not create it when DNS is Cloudflare or DnsAutoRecords is Manual."
   Readiness:
     Description: Expected first-boot behavior -- the appliance is warming up, not broken, until this completes.
-    Value: !If
-      # DnsSubzone=Create: nothing resolves until the delegation exists.
-      - CreatesSubzone
-      - !Sub "First boot takes ~3-10 minutes, but https://${ShareSubdomain}.${DnsZone} will not load until you add the NS records in SubzoneDelegationHint, they resolve, and Let's Encrypt issues the certificate -- this is expected, not a failed deploy. The appliance is ready when https://${ShareSubdomain}.${DnsZone}/healthz returns 200."
-      - !Sub "First boot takes ~3-10 minutes: instance provisioning, container pulls, DNS propagation, and Let's Encrypt TLS issuance. https://${ShareSubdomain}.${DnsZone} will not load until this finishes -- this is expected, not a failed deploy. The appliance is ready when https://${ShareSubdomain}.${DnsZone}/healthz returns 200."
+    Value: !Sub "First boot takes ~3-10 minutes: instance provisioning, container pulls, DNS propagation, and Let's Encrypt TLS issuance. https://${ShareSubdomain}.${DnsZone} will not load until this finishes -- this is expected, not a failed deploy. It is ready when https://${ShareSubdomain}.${DnsZone} opens. A message that the master key does not match the database means the key is wrong."
   MasterKeySecretArn:
     Description: The Secrets Manager secret holding BROCH_MASTER_KEY (generated by the stack unless you supplied one). Save a copy outside this stack (MasterKeyBackupCommand prints it); a new stack that reuses this database needs the same value as BrochMasterKey.
     Value: !Ref MasterKeySecret

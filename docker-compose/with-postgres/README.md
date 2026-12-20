@@ -61,8 +61,11 @@ docker compose up -d
 # 3. Watch the logs while Caddy provisions certs (first run takes ~30-60s)
 docker compose logs -f caddy
 
-# 4. Once you see "certificate obtained successfully", verify the endpoint
-curl -fsS https://broch.example.com/healthz
+# 4. Once you see "certificate obtained successfully", verify the endpoint: it prints nothing
+#    when Broch answers. On error 503, `curl -sS https://broch.example.com/` prints why: from
+#    Broch 2.2.0, a message that the master key does not match the database means
+#    BROCH_MASTER_KEY is wrong ("A wrong master key" below).
+curl -fsS -o /dev/null https://broch.example.com/
 ```
 
 <a id="first-run-sign-in-setup"></a>
@@ -83,6 +86,27 @@ Open `https://broch.example.com/setup/identity`, enter the token, enter your ide
 - **No file, or the token stopped working:** run `docker compose restart broch`. With no `BROCH_SETUP_TOKEN` in `.env`, a restart always writes a new token while sign-in is not set up.
 - **Your own token instead:** set `BROCH_SETUP_TOKEN` in `.env` (at least 32 bytes, `openssl rand -base64 32`) and `docker compose up -d`. It does not expire and works once per server start; once sign-in is set up, remove it from `.env` and run `docker compose up -d` again (a restart keeps the old environment). Starting sign-in setup again (below) does not re-arm it until the next start.
 - **Once sign-in is set up**, Broch removes the file and arms no new token. To start sign-in setup again (for example, locked out by a broken provider), run `docker compose exec broch dotnet Broch.Api.dll --reset-setup --clear-identity`, then read the new token with the command above. To store a provider from the host without the setup page, pipe its JSON to `docker compose exec -T broch dotnet Broch.Api.dll --set-identity -`; the JSON holds the provider's client secret, so delete any file you kept it in afterwards.
+
+## A wrong master key
+
+This applies to Broch 2.2.0 and later. At every start, before it changes anything, Broch checks `BROCH_MASTER_KEY` against the database. When the key does not match, Broch runs no migration, writes nothing and keeps everything stored as it is. Every request but `/healthz` (which still answers 200, so the container counts as healthy) then gets a 503 with this message, and `broch status` prints it as a failed `master-key` check:
+
+```text
+The master key (BROCH_MASTER_KEY) does not match this database. Start Broch with the key the database was first started with. If that key is lost, or Broch was set up again under the current key since, run the server once with --lost-master-key.
+```
+
+Broch asks for no setup token meanwhile, and retries nothing. Don't set `BROCH_VERSION` back to get rid of the message: a version before 2.2.0 does not check the key, so it starts under the wrong one and stores what it writes under it, which is lost once the right key is back. A database whose oldest encryption key is damaged shows the same message: restore a backup, or use the lost-key command. Fix it in one of two ways:
+
+- **Put the right key back:** set `BROCH_MASTER_KEY` in `.env` to the key the database was first started with and run `docker compose up -d` (a restart keeps the old environment). Everything stored under it works again: the site shows the sign-in page (or, on a server never set up, the setup page), not the message. A mistyped key gives the same message.
+- **The original key is lost:** the lost-key command removes the database's encryption keys the current key cannot read, and with them every secret stored under them, for good. A mistyped key, or this server's key while another server uses the database with the right one, looks the same as a lost one, so check the key first (your saved copies of `.env`, the backups' included), and back up the database ([Persistence](#persistence)): together with the original key, should it turn up, the backup is the only way back (its saved `.env` holds the current key, so restore it as it is, then put the original key in `.env` and run `docker compose up -d`). Then:
+  1. If `.env` sets `BROCH_SETUP_TOKEN` (or an override file or your shell does), remove it or give it a new value of at least 32 bytes (`openssl rand -base64 32`): whoever holds the old one could set sign-in up once the keys are gone. Then, either way, run `docker compose up -d --force-recreate broch`: the running container may still have the old value, and the recreate starts Broch with the settings now in `.env`, its key included: the key the next steps check against the database and keep, so don't change it until step 4 is done. While the keys are still there, Broch has the wrong key and changes nothing. If the command ends with an error, fix it and run it again before step 2. Do this step even if an earlier run already removed the keys: it is safe to repeat.
+  2. `docker compose exec broch dotnet Broch.Api.dll --lost-master-key` changes nothing: it prints how many encryption keys the current key cannot read, and, when there is something to remove, exits with code 2 on purpose. If it says there is nothing to remove, skip step 3. Any other output is an error: fix what it names and run step 2 again.
+  3. `docker compose exec broch dotnet Broch.Api.dll --lost-master-key --confirm` deletes those encryption keys and nothing else, prints how many it removed and kept, and exits 0 (a second run finds nothing to remove). If it fails, run step 2 again and go on from its answer.
+  4. Check that no old `BROCH_SETUP_TOKEN` is back in `.env`, an override file or your shell, then restart Broch: `docker compose up -d --force-recreate broch`; if it ends with an error, fix it and run it again. The site shows the setup page, or the sign-in page if sign-in was set up under the current key, not the message. On the setup page: if you gave `BROCH_SETUP_TOKEN` a new value, enter it; if you removed it, read the one-time token as [Sign-in setup](#sign-in-setup) says (`docker compose exec broch cat /app/broch-setup-token`). If the site still shows the message, start again at step 1. If step 2 then finds keys to remove again, either this server now runs another key than step 3 used (`.env` was edited), or another server with another key is using this database: stop that server. Don't run step 3 again until you have settled which key the database keeps: what step 3 removed comes back only from the backup you took before it. If step 2 finds nothing and the message stays, the site's address is not answered by this server.
+
+  Every secret stored under a removed key is lost: if sign-in was set up under one, it reopens [Sign-in setup](#sign-in-setup); if the license was, the License page asks for the license key from its email (support helps if the email is gone or the key no longer works); and a log destination's secret stored under one must be entered again. The key in `.env` is the database's key from now on: keep it with your backups.
+
+A server that was set up again under a new key on Broch 2.1 (it was started with another key, then given a new sign-in or license) shows this message once it is upgraded to 2.2.0. The lost-key command keeps everything the new key can read, its sign-in and license included; going back to the original key instead loses what was set up since.
 
 ## What's required in `.env`
 
@@ -158,6 +182,8 @@ A start that fails is tried again five times, a minute apart, which can take ove
    docker compose pull broch
    docker compose up -d
    ```
+
+If the site then shows only a message that the master key does not match the database, see [A wrong master key](#a-wrong-master-key).
 
 Release notes and version-specific steps: <https://broch.io/docs/self-hosting/upgrading/>
 

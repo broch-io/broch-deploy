@@ -120,4 +120,4 @@ committed=$({ printf '%s\n' 'BEGIN;' 'SELECT pg_current_xact_id() AS restore_xac
 
 # Start broch only now, after the import succeeded.
 docker compose up -d
-echo "restore: database restored and Broch started; check 'docker compose ps' and https://<your hostname>/healthz"
+echo "restore: database restored and Broch started; check 'docker compose ps' and that https://<your hostname> opens"

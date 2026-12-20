@@ -2,8 +2,7 @@
 // main.bicep deploys this at the DNS zone's resource group so the VM's managed identity can
 // complete Caddy's ACME DNS-01 challenge (write/cleanup TXT records) with no manual grant.
 // Scoped to the RG rather than a single zone because Caddy is configured with the resource
-// group and resolves the zone from the hostname. (A zone the template creates for the host itself,
-// dnsSubzone=Create, gets the zone-scoped grant in dns-zone-role.bicep instead.)
+// group and resolves the zone from the hostname.
 // Copyright (c) 2026 Broch, LLC. All rights reserved.
 
 @description('Principal (the VM managed identity) to grant DNS Zone Contributor.')

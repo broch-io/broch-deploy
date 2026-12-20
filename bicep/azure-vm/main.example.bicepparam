@@ -16,8 +16,8 @@ using 'main.bicep'
 
 // Master key — REQUIRED (>=32 chars). The at-rest encryption root; generate with
 // `openssl rand -base64 48` and supply the SAME value on every (re)deploy. For an existing DB,
-// use that database's key (a different key can't decrypt its data: Broch keeps it and starts
-// unconfigured until it gets the right key; a change an admin makes meanwhile replaces what it kept).
+// use that database's key (a different key can't decrypt its data: from Broch 2.2.0, Broch changes
+// nothing and shows only a message that the master key does not match, until it gets the right key).
 // Prefer --parameters over committing.
 param brochMasterKey = '<run: openssl rand -base64 48>' // placeholder is <32 chars on purpose — @minLength rejects it until you replace it
 
@@ -70,13 +70,10 @@ param cloudflareApiToken = '<cloudflare-zone-dns-token>' // Zone:Read + DNS:Edit
 // param dnsProvider        = 'Route53'
 // param awsAccessKeyId     = '<aws-access-key-id>'
 // param awsSecretAccessKey = '<aws-secret-access-key>' // prefer --parameters
-// A new Azure DNS zone for broch.example.com only, created in this resource group: no token and no
-// access to example.com's zone. Add the subzoneNameServers output as NS records for broch.example.com
-// at example.com's DNS provider. Developer Access stays off with it.
-// param dnsProvider          = 'AzureDns'
-// param dnsSubzone           = 'Create'
-// param dnsZoneResourceGroup = '<this-deployment-resource-group>'
-// Developer Access (optional): Caddy also issues *.access.<dnsZone> with the same credential.
+// Developer Access is required and defaults to 'access': Caddy issues *.access.<dnsZone> with the same
+// credential, so the DNS zone you give it must hold both broch.<dnsZone> and access.<dnsZone>. Fixed at
+// install; the app cannot change it afterwards.
+// With AzureDns and automatic records this deployment also creates *.access.<dnsZone> A 127.200.0.1.
 // param accessSubdomain = 'access'
 
 // Sign-in is set up IN-APP after the deploy, not here: open the setupUrl output and enter the

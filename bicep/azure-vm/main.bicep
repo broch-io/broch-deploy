@@ -19,7 +19,7 @@ param vmName string = 'broch'
 // must actually act on are grouped at the top instead of buried among thirty prefilled ones. Keep any
 // new secret param in this block. ---
 
-@description('REQUIRED — on every deploy AND every retry of a failed deployment (no default, so the portal Redeploy form and ARM validation both refuse an empty submission; that fail-fast is deliberate). The at-rest encryption root (BROCH_MASTER_KEY) — customer-owned, Broch never sees it. Redeploying? Enter the key you saved: the one the Azure Marketplace form generated, or the one you generated yourself. Never generate a new one for an existing installation. For a first direct deploy, generate a strong value with `openssl rand -base64 48` and store it in your own secret store; the SAME value must be supplied on every (re)deploy. For an Existing database this MUST be the key that database was encrypted with — a different key cannot decrypt what it protects: Broch keeps that data and starts unconfigured, in sign-in setup with no active license, until it starts with the right key again. Fix the key rather than setting Broch up again: a change an admin makes under the wrong key replaces what it kept. The server also rejects values under 32 bytes at boot.')
+@description('REQUIRED — on every deploy AND every retry of a failed deployment (no default, so the portal Redeploy form and ARM validation both refuse an empty submission; that fail-fast is deliberate). The at-rest encryption root (BROCH_MASTER_KEY) — customer-owned, Broch never sees it. Redeploying? Enter the key you saved: the one the Azure Marketplace form generated, or the one you generated yourself. Never generate a new one for an existing installation. For a first direct deploy, generate a strong value with `openssl rand -base64 48` and store it in your own secret store; the SAME value must be supplied on every (re)deploy. For an Existing database this MUST be the key that database was encrypted with — a different key cannot decrypt what it protects: from Broch 2.2.0, Broch changes nothing and shows only a message that the master key does not match the database, until it starts with the right key. The server also rejects values under 32 bytes at boot.')
 @minLength(32)
 @secure()
 param brochMasterKey string
@@ -114,14 +114,14 @@ param shareSubdomain string = 'broch'
 // Broch refuses a Share hostname that is a registrable domain (the zone apex), so a blank one is refused here.
 var checkedShareSubdomain = empty(trim(shareSubdomain)) ? fail('shareSubdomain is required and must not be only spaces: Broch does not run at the zone apex.') : shareSubdomain
 
-@description('Optional, Developer Access. Subdomain of dnsZone that Developer Access names endpoints under: "access" gives db.access.<dnsZone> and so on. Empty (default) leaves Access off. It must differ from shareSubdomain and sit neither under nor above it. Create the record *.<accessSubdomain>.<dnsZone> A 127.200.0.1 yourself: it resolves to each developer\'s own machine, never to this VM. Caddy issues the *.<accessSubdomain>.<dnsZone> certificate with the dnsProvider credential, so that credential must reach a zone that holds the Access names (see dnsZoneName). Broch reads the domain only from the deployment, never from the app; the README says how to change it on a running VM.')
-param accessSubdomain string = ''
+@description('Developer Access. Subdomain of dnsZone that Developer Access names endpoints under: "access" (the default) gives db.access.<dnsZone> and so on. Required: choose it now, because it is fixed at install and cannot be changed afterwards from the app (the README says how an operator changes it on a running VM). It must differ from shareSubdomain and sit neither under nor above it. The record *.<accessSubdomain>.<dnsZone> A 127.200.0.1 resolves to each developer\'s own machine, never to this VM: with dnsAutoRecords=Auto and an Azure DNS provider this deployment creates it; otherwise create it yourself (the accessDnsHint output prints it). Caddy issues the *.<accessSubdomain>.<dnsZone> certificate with the dnsProvider credential, so that credential must reach a zone that holds the Access names (see dnsZoneName).')
+param accessSubdomain string = 'access'
 
-@description('Advanced. The DNS zone that actually OWNS the records, when it differs from dnsZone — i.e. the tunnel host lives on a DELEGATED subdomain that is its own DNS zone (e.g. dnsZone=example.com for the URLs, but the delegated zone is share.example.com). Leave EMPTY (default) for the common case where dnsZone IS the DNS zone. When set, auto-DNS writes the A records into THIS zone and derives the record labels as the host relative to it — the same zone the ACME/cert path already resolves, so a valid cert can no longer coexist with an A-record write that 404s. The Azure Marketplace wizard fills this from the DNS zone you pick; direct-Bicep users set it only for a delegated zone.')
+@description('Advanced. The Azure DNS zone that actually OWNS the records, when it differs from dnsZone, e.g. dnsZone=corp.example.com while the Azure zone is example.com. Leave EMPTY (default) when dnsZone IS the Azure DNS zone. It must hold BOTH the Share host (<shareSubdomain>.<dnsZone>) and the Access domain (<accessSubdomain>.<dnsZone>): a zone delegated for the Share subdomain alone is refused, because the DNS credential only reaches that zone. When set, auto-DNS writes the A records into THIS zone and derives the record labels as the host relative to it. With an Azure DNS provider and dnsAutoRecords=Auto the zone named here (or dnsZone) must exist as an Azure DNS zone in dnsZoneResourceGroup, because the template writes the Access record there. The Azure Marketplace wizard fills this from the DNS zone you pick.')
 param dnsZoneName string = ''
 
 // --- TLS. Caddy issues and renews every certificate (the Share host + wildcard, and the Access
-// wildcard when accessSubdomain is set) by ACME DNS-01 with the one dnsProvider credential. A
+// wildcard) by ACME DNS-01 with the one dnsProvider credential. A
 // customer who needs their own certificate runs Docker Compose with-postgres-byo-cert instead. ---
 @allowed([
   'Cloudflare'
@@ -129,7 +129,7 @@ param dnsZoneName string = ''
   'AzureDnsServicePrincipal'
   'Route53'
 ])
-@description('DNS-01 provider Caddy issues the certificates with. AzureDns uses the VM\'s managed identity and the template auto-grants it DNS Zone Contributor (needs Owner/UAA on the zone RG). Every other provider authenticates with a credential you supply — no role assignment, so Contributor is enough to deploy.')
+@description('DNS-01 provider Caddy issues the certificates with. AzureDns uses the VM\'s managed identity and the template auto-grants it DNS Zone Contributor (needs Owner/UAA on the zone RG). Every other provider authenticates with a credential you supply, so no role assignment is made. With an Azure DNS provider and dnsAutoRecords=Auto the template also writes the Developer Access record into the zone\'s resource group, so the deployer needs permission to write DNS record sets there (Contributor on that resource group is enough for AzureDnsServicePrincipal).')
 param dnsProvider string = 'Cloudflare'
 
 // --- Automatic DNS records. Auto = the appliance creates + maintains the apex + wildcard
@@ -141,23 +141,11 @@ param dnsProvider string = 'Cloudflare'
 @description('Auto (default): the appliance auto-creates and maintains the apex + wildcard A records pointing at this VM\'s public IP (deploy, then set sign-in up), reusing the dnsProvider credential. Manual: you create the A records yourself — required when a load balancer, reverse proxy, or NAT gateway sits IN FRONT of this VM (its public IP is then not what clients should resolve to), or when you manage DNS out-of-band.')
 param dnsAutoRecords string = 'Auto'
 
-// --- Subzone delegation. Create: this deployment creates a public Azure DNS zone for the Broch host
-// (<shareSubdomain>.<dnsZone>) in its own resource group, grants the VM's managed identity DNS Zone
-// Contributor on that zone only, and outputs the zone's name servers for the customer to add as NS
-// records at their parent zone. No token or access to the parent zone is needed. Existing (default)
-// is the behaviour before this option. ---
-@allowed([
-  'Existing'
-  'Create'
-])
-@description('Existing (default): use a DNS zone you already have. Create: this deployment creates a public Azure DNS zone for the Broch subdomain only (<shareSubdomain>.<dnsZone>, for example broch.example.com) in this resource group, grants the VM\'s managed identity DNS Zone Contributor on that zone alone, and outputs its name servers (subzoneNameServers); add them as NS records for that subdomain at your domain\'s DNS provider. Broch then needs no token or access to your domain\'s zone. Needs dnsProvider=AzureDns, dnsZoneResourceGroup set to this resource group, dnsZoneName empty, and Developer Access off. Choose it on the first deployment: switching it changes the VM\'s boot configuration, so a redeploy over a running VM is refused; delete the VM first (README). Deleting this resource group deletes the zone; remove the NS records first.')
-param dnsSubzone string = 'Existing'
-
 @description('REQUIRED — contact email for the Let\'s Encrypt account Caddy registers. No default on purpose: Caddy refuses to start with an empty email (no TLS, no auto-DNS records), and the shared compose file refuses to start while it is blank. So a blank value must fail the deploy here, not produce an unreachable VM.')
 @minLength(3)
 param acmeEmail string
 
-@description('Resource group of the Azure DNS zone — required for dnsProvider=AzureDns or AzureDnsServicePrincipal (zone in this deployment\'s subscription). With dnsSubzone=Create, set it to this deployment\'s resource group: the zone is created there.')
+@description('Resource group of the Azure DNS zone — required for dnsProvider=AzureDns or AzureDnsServicePrincipal (zone in this deployment\'s subscription).')
 param dnsZoneResourceGroup string = ''
 
 @description('Azure AD tenant ID of the service principal — dnsProvider=AzureDnsServicePrincipal.')
@@ -324,7 +312,7 @@ var autoTlsCaddy = dnsProvider == 'Cloudflare' ? tlsCloudflare : (dnsProvider ==
 // zone + subdomain directly.
 var shareHost = '${checkedShareSubdomain}.${checkedDnsZone}'
 // The template applies Broch's Access-domain cap (253 less a 63-character name and its dot) to this
-// host too, so every share name under it is a DNS name (and a created subzone's name fits).
+// host too, so every share name under it is a DNS name.
 var wildcardHostname = length(shareHost) >= 190
   ? fail('The Broch host (<shareSubdomain>.<dnsZone>) is longer than 189 characters, so some share names under it would not be valid DNS names.')
   : shareHost
@@ -346,17 +334,18 @@ var accessHostBadLabels = filter(split(accessHost, '.'), l => empty(l) || starts
 // Broch refuses an Access domain ending in an all-digit label, which no DNS zone has.
 var accessHostNumericEnd = empty(string(reduce(split('0,1,2,3,4,5,6,7,8,9', ','), last(split(accessHost, '.')), (cur, c) => replace(string(cur), c, ''))))
 var checkedAccessDomain = empty(accessSub)
-  ? ''
+  // Access is chosen at install and cannot be added from the app afterwards, so a blank is refused.
+  ? fail('accessSubdomain is required: Developer Access is chosen at install and cannot be changed afterwards from the app. Use "access" (the default), or another subdomain of dnsZone.')
   : endsWith(trim(dnsZone), '.')
-  ? fail('dnsZone must not end in a dot when accessSubdomain is set: enter example.com, not example.com. (the Access domain is <accessSubdomain>.<dnsZone>).')
+  ? fail('dnsZone must not end in a dot: enter example.com, not example.com. (the Access domain is <accessSubdomain>.<dnsZone>).')
   : length(accessHost) >= 190
   ? fail('<accessSubdomain>.<dnsZone> is longer than 189 characters, so some Access names under it would not be valid DNS names.')
   : !empty(string(accessHostBadChars)) || !empty(accessHostBadLabels) || accessHostNumericEnd
   ? fail('accessSubdomain and dnsZone must make a DNS name (<accessSubdomain>.<dnsZone>): labels of letters, digits and hyphens, separated by dots, none empty, none starting or ending with a hyphen, each at most 63 characters; the Access domain\'s last label must not be all digits.')
   : accessSub == shareSub || endsWith(accessSub, '.${shareSub}') || endsWith(shareSub, '.${accessSub}')
   ? fail('accessSubdomain must differ from shareSubdomain and sit neither under nor above it (Share and Access would claim the same names).')
-  : !empty(accessAuthorityZone) && accessHost != accessAuthorityZone && !endsWith(accessHost, '.${accessAuthorityZone}')
-  ? fail('dnsZoneName does not contain the Access domain, so the DNS credential cannot issue the Access certificate. Use a DNS zone that holds both the Share and the Access names, leave accessSubdomain empty, or run Docker Compose with-postgres-byo-cert with your own certificates.')
+  : !empty(accessAuthorityZone) && (!endsWith(accessHost, '.${accessAuthorityZone}') || !endsWith('${shareSub}.${toLower(trim(dnsZone))}', '.${accessAuthorityZone}'))
+  ? fail('dnsZoneName must hold both the Share host (<shareSubdomain>.<dnsZone>) and the Access domain (<accessSubdomain>.<dnsZone>) as names inside it: the DNS credential only reaches that zone, so it could not issue both certificates. Use a DNS zone that holds both, or run Docker Compose with-postgres-byo-cert with your own certificates.')
   // The value the checks above measured, trimmed and in lower case (as Broch stores it), so no
   // stray whitespace or unchecked spelling reaches BROCH_ACCESS_DOMAIN.
   : accessHost
@@ -379,36 +368,6 @@ var checkedDnsZoneResourceGroup = usesAzureDns && empty(trim(dnsZoneResourceGrou
   : dnsZoneResourceGroup
 var azureSubscriptionId = usesAzureDns ? subscription().subscriptionId : ''
 
-// Subzone delegation (dnsSubzone=Create). The zone is the Broch host itself, so Caddy's certificate
-// and the A records (@ and * in it) both land there, with the system-assigned identity's zone-scoped
-// grant below. The Access domain, <accessSubdomain>.<dnsZone>, is outside it, so Access is refused.
-// Every check depends only on parameters, so each fail() stops the deployment at preflight; the
-// zone's name reads this variable, which keeps them wired in. Off, the name is a placeholder that no
-// resource is created with.
-var createsSubzone = dnsSubzone == 'Create'
-var subzoneName = toLower(wildcardHostname)
-var subzoneBadChars = reduce(dnsNameChars, subzoneName, (cur, c) => replace(string(cur), c, ''))
-var subzoneBadLabels = filter(split(subzoneName, '.'), l => empty(l) || startsWith(l, '-') || endsWith(l, '-') || length(l) >= 64)
-var checkedSubzoneName = !createsSubzone
-  ? 'subzone-off.invalid'
-  : dnsProvider != 'AzureDns'
-  ? fail('dnsSubzone=Create needs dnsProvider=AzureDns: the deployment creates an Azure DNS zone, and the VM\'s managed identity issues the certificate in it.')
-  : !empty(trim(dnsZoneName))
-  ? fail('Leave dnsZoneName empty with dnsSubzone=Create: the appliance writes its records into the zone the deployment creates.')
-  // Not trimmed: Caddy receives dnsZoneResourceGroup as given, so a padded name must be refused here.
-  : toLower(dnsZoneResourceGroup) != toLower(resourceGroup().name)
-  ? fail('With dnsSubzone=Create, set dnsZoneResourceGroup to this deployment\'s resource group: the deployment creates the zone there.')
-  : !empty(accessSub)
-  ? fail('Leave accessSubdomain empty with dnsSubzone=Create: the Access domain is outside the created zone, so its certificate cannot be issued there. Use dnsSubzone=Existing with a DNS zone that holds both the Share and the Access names.')
-  // Its length is already held to 189 by wildcardHostname.
-  : !empty(string(subzoneBadChars)) || !empty(subzoneBadLabels)
-  ? fail('With dnsSubzone=Create, <shareSubdomain>.<dnsZone> must be a DNS name: labels of letters, digits and hyphens, separated by dots, none empty, none starting or ending with a hyphen, each at most 63 characters (no trailing dot on dnsZone).')
-  : subzoneName
-// The zone the A records go into: with dnsSubzone=Create, the Broch host itself, so the cloud-init
-// render writes @ and * at the zone apex. (Caddy's resource group stays checkedDnsZoneResourceGroup,
-// which the check above holds to this resource group.)
-var dnsRecordsZoneName = createsSubzone ? wildcardHostname : dnsZoneName
-
 // cloud-init.yaml carries __TOKEN__ placeholders; substitute them before base64.
 // Token→value table folded over the file with reduce(). The base64 blobs are pure
 // base64 (no underscores), so they never collide with a __TOKEN__ placeholder.
@@ -427,7 +386,7 @@ var cloudInitTokens = [
   ['__REGISTRY_USERNAME__', registryUsername]
   ['__REGISTRY_PASSWORD__', registryPassword]
   ['__WILDCARD_HOSTNAME__', wildcardHostname]
-  // Developer Access: the domain (empty = off) lands in .env, where the compose fans it out to Caddy
+  // Developer Access: the domain lands in .env, where the compose fans it out to Caddy
   // (which issues its wildcard with the dnsProvider credential) and broch; the access-cert service
   // copies that certificate to the volume Broch reads.
   ['__ACCESS_DOMAIN__', checkedAccessDomain]
@@ -449,10 +408,9 @@ var cloudInitTokens = [
   // only lands in the non-executed .env content, where it's inert.)
   ['__DNS_ZONE_B64__', base64(dnsZone)]
   ['__SHARE_SUBDOMAIN_B64__', base64(shareSubdomain)]
-  // The zone auto-DNS actually writes into — dnsZone unless a delegated subzone was supplied. Empty
+  // The zone auto-DNS actually writes into — dnsZone unless dnsZoneName was supplied. Empty
   // in the common case; the render falls back to dnsZone then, so existing deploys are unchanged.
-  // With dnsSubzone=Create it is the created zone, which is the Broch host itself.
-  ['__DNS_ZONE_NAME_B64__', base64(dnsRecordsZoneName)]
+  ['__DNS_ZONE_NAME_B64__', base64(dnsZoneName)]
   // The __AZURE_*__ token names are intentionally NOT renamed — they are internal
   // substitution placeholders. The .env var NAMES they populate were renamed to
   // AZURE_DNS_* in cloud-init.yaml; "correcting" this apparent mismatch breaks substitution.
@@ -990,18 +948,20 @@ resource vm 'Microsoft.Compute/virtualMachines@2025-04-01' = {
   // completion sentinel after every secret lands -- so a missed one fails closed rather than starting
   // broch half-configured.) Managed mode additionally waits for the provisioned DB (broch runs EF
   // migrations against it on boot; the chain pulls in the private DNS link too).
+  // dnsAccessRecord is deliberately not listed: it lives in the zone's own resource group, and a
+  // dependsOn on it would name that group even when the module is skipped (Cloudflare, Route 53,
+  // Manual), where the group is empty.
   dependsOn: databaseMode == 'Managed' ? [kvVmPassword, secMasterKey, secSetupToken, secCloudflare, secAzureDnsSecret, secAwsKeyId, secAwsSecret, postgresServer] : [kvVmPassword, secMasterKey, secDbConn, secPgPassword, secSetupToken, secCloudflare, secAzureDnsSecret, secAwsKeyId, secAwsSecret]
 }
 
 // Auto-grant the VM's managed identity "DNS Zone Contributor" on the DNS zone's resource group,
 // so Caddy's ACME DNS-01 works with NO manual post-deploy step. Scoped to the RG (Caddy is
 // configured with the RG, not a single zone — it finds the zone matching the hostname, which may be
-// any ancestor of it). dnsSubzone=Create skips it: that zone is the host itself, so the grant below
-// is zone-scoped. Requires the deployer to have Owner / User Access Administrator on that RG; a
+// any ancestor of it). Requires the deployer to have Owner / User Access Administrator on that RG; a
 // deployer with only
 // Contributor uses dnsProvider=AzureDnsServicePrincipal instead. RBAC propagation is eventual —
 // Caddy retries issuance until the grant lands.
-module dnsRoleAssignment 'dns-role.bicep' = if (azureDnsManagedIdentity && !createsSubzone) {
+module dnsRoleAssignment 'dns-role.bicep' = if (azureDnsManagedIdentity) {
   name: 'broch-dns-role'
   scope: resourceGroup(dnsZoneResourceGroup)
   params: {
@@ -1009,31 +969,23 @@ module dnsRoleAssignment 'dns-role.bicep' = if (azureDnsManagedIdentity && !crea
   }
 }
 
-// dnsSubzone=Create: the Broch host's own public zone, in this resource group. The customer delegates
-// it from the parent zone with the NS records in the subzoneNameServers output. It goes when the
-// resource group is deleted; a new deployment's zone gets new name servers. Once it is gone, the
-// parent's NS records for it dangle and must be removed: a dangling delegation to a cloud DNS service
-// can be taken over (README, "An Azure DNS zone for Broch only").
-resource brochSubzone 'Microsoft.Network/dnsZones@2018-05-01' = if (createsSubzone) {
-  name: checkedSubzoneName
-  location: 'global'
-  properties: {
-    zoneType: 'Public'
-  }
-}
-
-// DNS Zone Contributor for the VM's system-assigned identity (the one Caddy's Azure DNS module uses) on
-// the created zone only, not its resource group: it can write the certificate challenge and the A
-// records there and nowhere else. The zone is named exactly the Broch host, so Caddy's zone lookup
-// (the SOA of _acme-challenge.<host>, once delegated) and the dynamic_dns block both name it. The
-// deployer needs Owner or User Access Administrator on this resource group, as dnsProvider=AzureDns
-// already does on the zone's. RBAC propagation is eventual; Caddy retries until the grant lands. A
-// module so the assignment's name includes the principal (dns-zone-role.bicep says why).
-module subzoneDnsRole 'dns-zone-role.bicep' = if (createsSubzone) {
-  name: 'broch-dns-zone-role'
+// The Developer Access wildcard record, *.<access domain> A 127.200.0.1. It must point at each
+// developer's own machine, so Caddy's automatic records (which follow this VM's public IP) cannot
+// create it: the template writes this one fixed record into the zone itself. Only for an Azure DNS
+// provider with dnsAutoRecords=Auto; any other provider or Manual, the operator creates it (the
+// accessDnsHint output prints it). The zone is dnsZoneName when it is set,
+// else dnsZone; checkedAccessDomain is always inside it
+// (checked above), so the record name is the Access domain with the zone cut off. The deployer needs
+// write access to dnsZoneResourceGroup: dnsProvider=AzureDns already needs Owner or User Access
+// Administrator there, and Contributor there covers a record set for AzureDnsServicePrincipal.
+var accessRecordZone = toLower(trim(empty(trim(dnsZoneName)) ? dnsZone : dnsZoneName))
+var createsAccessRecord = usesAzureDns && dnsAutoRecords == 'Auto'
+module dnsAccessRecord 'dns-access-record.bicep' = if (createsAccessRecord) {
+  name: 'broch-dns-access-record'
+  scope: resourceGroup(checkedDnsZoneResourceGroup)
   params: {
-    zoneName: brochSubzone.name
-    principalId: vm.identity!.principalId
+    zoneName: accessRecordZone
+    recordName: '*.${take(checkedAccessDomain, length(checkedAccessDomain) - length(accessRecordZone) - 1)}'
   }
 }
 
@@ -1045,22 +997,17 @@ var sshStateWithHint = empty(sshAllowedCidr) ? 'closed (set sshAllowedCidr to op
 // before the appliance is reachable (VM boot + image pull + DNS propagation + ACME issuance).
 // Surface it as an output so the portal shows it right when the customer is about to hit the URL,
 // so the first-boot wait is not misread as a failed deploy.
-output readiness string = createsSubzone
-  // dnsSubzone=Create: nothing resolves until the customer's delegation exists.
-  ? 'First boot takes ~3-10 minutes, but https://${wildcardHostname} will not load until you add the NS records in subzoneDelegationHint, they resolve, and Let\'s Encrypt issues the certificate -- this is expected, not a failed deploy. The appliance is ready when https://${wildcardHostname}/healthz returns 200.'
-  : 'First boot takes ~3-10 minutes: VM provisioning, container pulls, DNS propagation, and Let\'s Encrypt TLS issuance. https://${wildcardHostname} will not load until this finishes -- this is expected, not a failed deploy. The appliance is ready when https://${wildcardHostname}/healthz returns 200.'
+output readiness string = 'First boot takes ~3-10 minutes: VM provisioning, container pulls, DNS propagation, and Let\'s Encrypt TLS issuance. https://${wildcardHostname} will not load until this finishes -- this is expected, not a failed deploy. It is ready when https://${wildcardHostname} opens. A message that the master key does not match the database means the key is wrong.'
 output publicIpAddress string = publicIp.properties.ipAddress
 output dnsHint string = dnsAutoRecords == 'Auto'
   ? 'dnsAutoRecords=Auto: the appliance creates and maintains the A records ${wildcardHostname} and *.${wildcardHostname} -> ${publicIp.properties.ipAddress} itself; there are none to create.'
-  // The created zone hides any record for the host at the parent, so Manual records go in it.
-  : createsSubzone
-  ? 'Create A records in the Azure DNS zone this deployment created, ${checkedSubzoneName} (not in ${dnsZone}): @ and * -> ${publicIp.properties.ipAddress}.'
   : 'Create A records: ${wildcardHostname} and *.${wildcardHostname} -> ${publicIp.properties.ipAddress} (DNS-only / grey-cloud on Cloudflare)'
-// Developer Access: the loopback record is the operator's (it never points at this VM, so the
-// appliance's automatic records don't make it).
-output accessDnsHint string = empty(checkedAccessDomain)
-  ? 'Developer Access is off (accessSubdomain is empty).'
-  : 'Developer Access: create *.${checkedAccessDomain} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer\'s own machine; the appliance does not create it.'
+// Developer Access: the loopback record never points at this VM, so Caddy's automatic records don't
+// make it. This deployment creates it for an Azure DNS provider with dnsAutoRecords=Auto; otherwise
+// it is the operator's, and this output prints it.
+output accessDnsHint string = createsAccessRecord
+  ? 'Developer Access: this deployment created *.${checkedAccessDomain} A 127.200.0.1 in the Azure DNS zone ${accessRecordZone}. It resolves to each developer\'s own machine, never to this VM; there is nothing to create.'
+  : 'Developer Access: create *.${checkedAccessDomain} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer\'s own machine; this deployment does not create it.'
 output databaseHost string = databaseMode == 'Managed' ? pgHost : (databaseMode == 'Local' ? 'local (PostgreSQL on this VM)' : 'external (you supplied the connection string)')
 output keyVaultName string = keyVault.name
 output breakGlassKeyVaultName string = usePassword ? bgKvName : ''
@@ -1070,15 +1017,7 @@ output managedIdentityPrincipalId string = vm.?identity.?principalId ?? ''
 // Contributor goes to the system-assigned identity (managedIdentityPrincipalId above, present only in
 // that mode), which Caddy's Azure DNS module picks because it is configured without a client_id.
 output vmIdentityPrincipalId string = vmIdentity.properties.principalId
-output dnsRoleAssignment string = createsSubzone
-  ? 'DNS Zone Contributor granted automatically on the created zone "${checkedSubzoneName}" only.'
-  : azureDnsManagedIdentity ? 'DNS Zone Contributor granted automatically on resource group "${dnsZoneResourceGroup}".' : '(provider authenticates with a supplied credential; no role assignment)'
-// dnsSubzone=Create: the created zone's name servers, to add as NS records for the Broch host at the
-// parent zone's DNS provider. Empty with dnsSubzone=Existing.
-output subzoneNameServers array = createsSubzone ? brochSubzone!.properties.nameServers : []
-output subzoneDelegationHint string = createsSubzone
-  ? 'At the DNS provider for ${dnsZone}, add NS records for ${checkedSubzoneName} with these values: ${join(brochSubzone!.properties.nameServers, ', ')}. Broch\'s certificate is issued once the delegation resolves; Caddy retries with a growing wait, so restart Caddy after adding them (README). Before deleting this resource group, remove these NS records: a delegation to a deleted zone can be taken over.'
-  : 'dnsSubzone is Existing: no DNS zone was created.'
+output dnsRoleAssignment string = azureDnsManagedIdentity ? 'DNS Zone Contributor granted automatically on resource group "${dnsZoneResourceGroup}".' : '(provider authenticates with a supplied credential; no role assignment)'
 // Sign-in setup: a fresh install starts in it, and this is the page where the deployer enters the
 // setupToken they supplied (Broch 2.1.0 and later).
 output setupUrl string = uri('https://${wildcardHostname}', '/setup/identity')
