@@ -1592,6 +1592,14 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
     if fixed_env is None:
         raise RuntimeError(f"{path}: no valid base case renders")
     fixed = {k: lookup(fixed_env, k) for k in target.fixed_keys}
+    # Fixed keys the template derives from an input (a VM's Access domain is <accessSubdomain>.<dnsZone>), so
+    # they differ from case to case: each is declared with its reason and is not held to being constant.
+    derived = spec.get("derived_from_inputs", {})
+    if set(derived) - set(target.fixed_keys):
+        raise SystemExit(f"{path}: derived_from_inputs names keys that are not fixed: {sorted(set(derived) - set(target.fixed_keys))}")
+    for key, decl in derived.items():
+        if not isinstance(decl, dict) or not str(decl.get("why", "")).strip() or decl.get("from") not in inputs:
+            raise SystemExit(f"{path}: derived_from_inputs.{key} needs {{'from': an input key, 'why': its reason}}")
 
     def expressible(key: str, value: str) -> bool:
         """Whether the template can send this value: an input; or, for a key it supplies itself (fixed or
@@ -1648,7 +1656,7 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
     unvalidated = "unvalidated" in spec
     if unvalidated and not (isinstance(spec["unvalidated"], dict) and str(spec["unvalidated"].get("why", "")).strip()):
         raise SystemExit(f"{path}: unvalidated needs its reason (a non-empty why)")
-    failures, stricter, renders = [], 0, []
+    failures, stricter, renders, render_configs = [], 0, [], []
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         for case, rendered, violations, boot in pool.map(judge, case_list):
             accepted, why = verdicts[case.name]
@@ -1666,6 +1674,7 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
                 raise RuntimeError(f"{path}: plan accepts {case.name!r} but console refuses to render it")
             if rendered is not None:
                 renders.append(rendered)
+                render_configs.append(case.config)
                 if accepted:
                     for key, value in case.config.items():
                         sent = lookup(rendered, key)
@@ -1691,6 +1700,15 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
             if key not in fixed:
                 failures.append(f"UNMAPPED: the template sends {env_name(key)} (rule {rule['id']}), but "
                                 "scripts/config-contract-targets.json neither maps an input to it nor declares it fixed")
+            elif key in derived:
+                # Not constant, but it must follow the input it is derived from: every render sends a value
+                # that is a subdomain of that input's value as the case set it.
+                source = derived[key]["from"]
+                for config, value in zip(render_configs, sent):
+                    zone = (config.get(source) or "").strip().lower()
+                    if not value or not zone or not value.strip().lower().endswith("." + zone):
+                        failures.append(f"NOT DERIVED: {key} is declared derived from {source} but the template sends "
+                                        f"{value!r} for {config.get(source)!r}")
             elif len(set(sent)) > 1:
                 failures.append(f"NOT FIXED: {key} is declared fixed but the template sends {sorted(set(map(str, sent)))}")
     # Every rule over a template input, whose conditions the template's fixed values allow, has a case.

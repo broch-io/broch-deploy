@@ -52,8 +52,10 @@ docker compose up -d
 # 3. Wait for Caddy to issue certs + broch to come up
 docker compose logs -f broch caddy
 
-# 4. Verify
-curl -fsS https://broch.example.com/healthz
+# 4. Verify: prints nothing when Broch answers. On error 503, `curl -sS https://broch.example.com/`
+#    prints why: from Broch 2.2.0, a message that the master key does not match the database
+#    means BROCH_MASTER_KEY is wrong (see below).
+curl -fsS -o /dev/null https://broch.example.com/
 ```
 
 If broch fails to connect to the DB at startup, the most common causes:
@@ -66,6 +68,8 @@ If broch fails to connect to the DB at startup, the most common causes:
 Broch logs the actual Npgsql error on startup — `docker compose logs broch | grep -i postgres` will surface it.
 
 A fresh install starts in sign-in setup: set up sign-in in the app with the one-time setup token (`docker compose exec broch cat /app/broch-setup-token`, then `https://broch.example.com/setup/identity`). See [Sign-in setup](../with-postgres/README.md#sign-in-setup), which applies here unchanged.
+
+A wrong master key: from Broch 2.2.0, a `BROCH_MASTER_KEY` that does not match the database (for example a new `.env` on an existing database) leaves everything stored as it is and shows only a message saying so. See [A wrong master key](../with-postgres/README.md#a-wrong-master-key), which applies here unchanged, except that the database backup before the lost-key command, and any restore of it, uses your provider's tools (this variant has no backup script, so no saved copy of `.env`); after a restore, put the original key in `.env` and run `docker compose up -d` as there.
 
 ## Developer Access (optional)
 

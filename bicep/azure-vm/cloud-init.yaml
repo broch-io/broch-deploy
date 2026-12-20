@@ -93,7 +93,7 @@ write_files:
       BROCH_VERSION=__BROCH_VERSION__
       BROCH_IMAGE=__BROCH_IMAGE__
       BROCH_WILDCARD_HOSTNAME='__WILDCARD_HOSTNAME__'
-      # Developer Access domain, <accessSubdomain>.<dnsZone> (empty = Access off). The compose hands it
+      # Developer Access domain, <accessSubdomain>.<dnsZone> (required). The compose hands it
       # to broch (API__ACCESSDOMAINNAME) and to Caddy, which issues *.<domain> with the DNS credential.
       BROCH_ACCESS_DOMAIN='__ACCESS_DOMAIN__'
       # Seed for broch's public-IP setting (compose maps it to API__PUBLICIP). This is the Static
@@ -184,8 +184,8 @@ runcmd:
       # The public host tls.caddy serves / the URLs use, composed from dnsZone + share subdomain
       # (never empty: the template refuses a blank shareSubdomain).
       HOST="$SUB.$DNS_ZONE"
-      # The zone auto-DNS WRITES into: dnsZone normally, but for a DELEGATED subdomain the real zone is
-      # a subdomain of dnsZone -- passed explicitly as dnsZoneName so we neither assume nor need a
+      # The zone auto-DNS WRITES into: dnsZone normally, but when the real zone is not dnsZone itself
+      # it is passed explicitly as dnsZoneName so we neither assume nor need a
       # runtime SOA lookup. Resolves to the SAME zone the ACME/tls path uses, so a valid cert can no
       # longer coexist with an A-record write that 404s (the failure this replaced).
       ZONE="${ZONE_NAME:-$DNS_ZONE}"

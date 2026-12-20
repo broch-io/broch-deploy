@@ -61,13 +61,18 @@ $EDITOR .env   # BROCH_MASTER_KEY, BROCH_WILDCARD_HOSTNAME, POSTGRES_PASSWORD
 # 3. Start
 docker compose up -d
 
-# 4. Verify (give Postgres a minute on first run)
+# 4. Verify (give Postgres a minute on first run): curl prints nothing when Broch answers.
+#    On error 503, `curl -sS https://broch.example.com/` prints why: from Broch 2.2.0, a
+#    message that the master key does not match the database means BROCH_MASTER_KEY is
+#    wrong (see "A wrong master key" below).
 docker compose ps
-curl -fsS https://broch.example.com/healthz
+curl -fsS -o /dev/null https://broch.example.com/
 
 # 5. Set up sign-in: read the one-time setup token, then open https://broch.example.com/setup/identity
 docker compose exec broch cat /app/broch-setup-token
 ```
+
+A wrong master key: from Broch 2.2.0, a `BROCH_MASTER_KEY` that does not match the database (for example a new `.env` on an existing database) leaves everything stored as it is and shows only a message saying so. See [A wrong master key](../with-postgres/README.md#a-wrong-master-key), which applies here unchanged; this variant's backup is under [Persistence](#persistence).
 
 ## Developer Access (optional)
 

@@ -6,8 +6,13 @@
     "- inputs: the template input that sets each Broch configuration key. The check fails if the template sends a key a",
     "  rule checks that is not accounted for here (inputs, fixed, generated, secret_inputs), so this can't drop a key silently.",
     "- fixed: keys the template hard-codes (the check verifies they are the same in every case; Broch still judges them),",
-    "  or derives only from inputs the base parameters hold constant: the VM targets' Access domain,",
-    "  <AccessSubdomain>.<DnsZone>, whose guards are tested on the compiled templates instead.",
+    "  or derives only from inputs the base parameters hold constant. The VM targets' Access domain,",
+    "  <AccessSubdomain>.<DnsZone>, follows the zone input, so it is declared in derived_from_inputs; its guards are",
+    "  tested on the compiled templates instead.",
+    "- derived_from_inputs: {key: {from, why}} for fixed keys the template composes from an input (a VM's Access domain is",
+    "  <accessSubdomain>.<dnsZone>, and the zone is an input), so the value differs between cases; the key is still",
+    "  declared fixed (the template supplies it itself) but, instead of being the same in every case, it must in every",
+    "  render be a subdomain of the value the case gave the `from` input (a blank or unrelated value fails).",
     "- secret_inputs: settings the template passes from an input as a secret reference (not in what it renders).",
     "  deploy-lint is what proves those references are wired.",
     "- generated: keys the template generates itself (accounted for, but no remaining kind renders a generator).",
@@ -135,6 +140,12 @@
         "Database:Provider",
         "Api:AccessDomainName"
       ],
+      "derived_from_inputs": {
+        "Api:AccessDomainName": {
+          "from": "Api:WildcardHostname",
+          "why": "The Access domain is <AccessSubdomain>.<DnsZone> with the subdomain held at its default, so it follows the DnsZone input from case to case."
+        }
+      },
       "stricter": [
         {
           "kind": "refuses_pattern",
@@ -189,6 +200,12 @@
         "Database:Provider",
         "Api:AccessDomainName"
       ],
+      "derived_from_inputs": {
+        "Api:AccessDomainName": {
+          "from": "Api:WildcardHostname",
+          "why": "The Access domain is <accessSubdomain>.<dnsZone> with accessSubdomain held at its default (access), so it follows the dnsZone input from case to case."
+        }
+      },
       "inputs": {
         "BROCH_MASTER_KEY": "brochMasterKey",
         "BROCH_SETUP_TOKEN": "setupToken",
@@ -215,6 +232,12 @@
         }
       ],
       "stricter_extra": [
+        {
+          "kind": "refuses_pattern",
+          "pattern": ":[0-9]+$",
+          "error": "accessSubdomain and dnsZone must make a DNS name",
+          "why": "The VM always sets up Access, whose domain is <accessSubdomain>.<dnsZone>, and a DNS zone has no port, so a zone entered with one (example.com:8443) is refused; Broch accepts a wildcard hostname with a port."
+        },
         {
           "kind": "refuses_pattern",
           "pattern": "^[^.]*\\.?$|^\\.",
