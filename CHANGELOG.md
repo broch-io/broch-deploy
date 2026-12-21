@@ -48,6 +48,8 @@ This release carries everything in 2.1.0, 2.1.1 and 2.1.2. Only the 2.1.2 server
 
 ## 1.36.0
 
+Broch 1.x, this release included, is withdrawn and no longer supported. 2.x has no in-place upgrade from 1.x: install it on a new, empty database.
+
 ### Changed
 
 - **Clearer licensing and monthly active-user accounting.** The admin app describes manual-license expiry more accurately and can show optional update notifications. Refused or failed connection attempts no longer consume monthly seats.
@@ -69,7 +71,7 @@ This release carries everything in 2.1.0, 2.1.1 and 2.1.2. Only the 2.1.2 server
 - A server with `CENTRALSERVER__VALIDATIONTIMEOUTSECONDS` outside 1–300, or `BROCHTOKEN__LIFETIMEMINUTES` outside 5–1440 (including 0, negative or non-numeric values), now fails at startup with a message naming the variable and its range, and `--check-config` reports it. Unset or in-range values, including the defaults 30 and 60, are unaffected.
 - A server whose `API__ACCESSDOMAINNAME` equals `API__WILDCARDHOSTNAME` (case-insensitive) now fails at startup before anything is stored, and `--check-config` reports it. A server whose `API__WILDCARDHOSTNAME` equals the access domain already stored in its database also fails at startup, with the SQL that clears the stored value. Either pair would make Share and Access routes collide.
 - A connection Broch refuses (terms not accepted, expired trial, a Share policy, a name in use, a setup failure, an Access refusal) no longer uses a monthly seat. A Share seat is used when the tunnel is set up, and an Access seat when Access opens a connection to a service, so the Seats page and the usage count can be lower than before for the same activity.
-- Broch CLIs older than 1.36.0 can no longer sign in to this server; their `broch auth login` fails with "Invalid input. Please check your command parameters." Upgrade with `npm install -g @broch/cli@~1.36.0`.
+- Broch CLIs older than 1.36.0 can no longer sign in to this server; their `broch auth login` fails with "Invalid input. Please check your command parameters."
 - Web app users are signed out once by the upgrade and sign in again (the auth cookies are renamed with the `__Host-` prefix).
 - When proxying HTTP for Share or TLS-terminated Access, Broch removes `Forwarded`, `X-Real-IP`, `X-Original-For` and `X-Original-Proto` headers. For Share, `X-Forwarded-For` contains the client address Broch resolves, subject to its trusted-proxy configuration.
 - Apps behind Access in TLS terminate mode now receive their own hostname with its port as `Host` (for example `app.internal:8080`), with `Origin` and `Referer` to match. An app that checks `Host` against a list of names without ports may need its port added.
@@ -203,7 +205,7 @@ The templates in this repository now pin 1.35.0 and carry these changes. Read th
 
 ### Security
 
-- **CLI HTTP transport security updates.** The separately installed `broch` CLI `1.32.0` bundles updated HTTP transport dependencies that address vulnerabilities known when this release shipped. Upgrading the server image does not update an existing CLI installation: if you use CLI `1.31.0` or earlier, run `npm install -g @broch/cli@1.32.0` (or install a newer stable CLI release) separately.
+- **CLI HTTP transport security updates.** The separately installed `broch` CLI `1.32.0` bundles updated HTTP transport dependencies that address vulnerabilities known when this release shipped. Upgrading the server image does not update an existing CLI installation: if you use CLI `1.31.0` or earlier, upgrade it separately.
 
 ## 1.31.0
 
