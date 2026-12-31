@@ -16,12 +16,14 @@ the fragment whose (plugin, credential env keys) match the provider it is wiring
 Route 53 variants. Pure static, no cloud. Exit 0 = in sync, 1 = drift.
 
 Later sections guard the rest of the Caddy wiring the same way: the auto-DNS fragment (5), the
-Developer Access writer and certificate bridge (6), and the network namespace caddy and broch share
-with the netns service (7).
+Access writer and certificate bridge (6), the network namespace caddy and broch share
+with the netns service (7), the hostname Broch provides under on-broch.io (8), and what the Compose
+installer asks for and writes (9).
 
 CANONICAL CATALOG -- the single source of truth this guard validates every target against. A new
 fragment / provider must be added here (and to each target) together, or the guard fails.
 """
+import importlib.util
 import os
 import re
 import sys
@@ -247,6 +249,14 @@ DDNS_DIRS = ["with-postgres", "with-postgres-external"]
 DDNS_IMPORT = "import /etc/caddy/dynamic-dns.caddy"
 DDNS_MOUNT = "./dynamic-dns.caddy:/etc/caddy/dynamic-dns.caddy"
 DDNS_MODULE = "caddy-dynamicdns"
+
+
+def dockerfile_code(directory: str) -> str:
+    """A stack's Caddy.Dockerfile without its comment lines, which name the modules too."""
+    lines = read(f"{REPO}/docker-compose/{directory}/Caddy.Dockerfile").splitlines()
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
 # The exact mapping the broch service must carry -- the key ALONE is not enough: it must be fed from
 # the deploy's BROCH_PUBLIC_IP seed (`API__PUBLICIP: ${BROCH_PUBLIC_IP...}`), or a wrong/renamed value
 # passes a key-presence check while the seed silently never reaches broch.
@@ -263,7 +273,7 @@ if ddns_frag[0] != ddns_frag[1]:
 for d in DDNS_DIRS:
     caddyfile = read(f"{REPO}/docker-compose/{d}/Caddyfile")
     compose = read(f"{REPO}/docker-compose/{d}/docker-compose.yml")
-    dockerfile = read(f"{REPO}/docker-compose/{d}/Caddy.Dockerfile")
+    dockerfile = dockerfile_code(d)
     # (b) import AND mount move together -- an import with no mount boot-fails; a mount with no import
     #     is silently inert.
     if DDNS_IMPORT not in caddyfile:
@@ -290,7 +300,7 @@ if len(errors) == ddns_before:
     notes.append("auto-DNS fragment moves in lockstep (byte-identical, import+mount, dockerfile, seed key, byo-excluded)")
 
 
-# --- 6. Developer Access: the caddy access-site writer and the access-cert bridge move together ----
+# --- 6. Access: the caddy access-site writer and the access-cert bridge move together ----
 # Both scripts are copied into with-postgres-external (the VM appliances embed the two compose files
 # whole). A fix to one copy that misses the other leaves that shape issuing, or copying, the Access
 # certificate differently.
@@ -396,7 +406,7 @@ if "10443" not in group_ids(byo.get("broch", {}) or {}, "with-postgres-byo-cert"
 if env_value(byo.get("broch", {}) or {}, ACCESS_DOMAIN_ENV[0]) != ACCESS_DOMAIN_ENV[1]:
     errors.append(f"with-postgres-byo-cert/docker-compose.yml: broch must set {ACCESS_DOMAIN_ENV[0]} to {ACCESS_DOMAIN_ENV[1]}")
 if len(errors) == access_before:
-    notes.append("Developer Access writer + bridge identical in both copies and Caddy-only; env, init, group, mounts, Broch's Access domain and imports agree")
+    notes.append("Access writer + bridge identical in both copies and Caddy-only; env, init, group, mounts, Broch's Access domain and imports agree")
 
 
 # --- 7. Shared network namespace: caddy and broch join a do-nothing netns service -----------------
@@ -498,6 +508,97 @@ if len(errors) == netns_before:
     notes.append("caddy and broch share the netns namespace in every compose file; only netns publishes ports; "
                  "broch on loopback with no trusted-proxy seed; Caddyfiles and auto-DNS renderers use localhost:8080; "
                  "Caddy's admin API is on its Unix socket")
+
+
+# --- 8. A hostname under on-broch.io: Broch's DNS snippet, the reload loop and the two volumes -------
+# Section 6 holds caddy's start script the same in both copies. This holds the parts of it that must
+# match something else, and what the script needs around it.
+SITE_TLS_IMPORT = "import /etc/caddy/site-tls.caddy"
+ACMEPROXY = re.compile(r"--with github\.com/caddy-dns/acmeproxy@v\d+\.\d+\.\d+(?=\s|$)")
+PROVIDED_SCRIPT = (
+    "echo 'import /etc/caddy/tls.caddy' > /etc/caddy/site-tls.caddy",
+    r"printf '*.%s {\n\timport /etc/caddy/site-tls.caddy\n\tabort\n}\n'",
+    "dns acmeproxy %s", "https://api.broch.io/api/provided-names/challenge", RESOLVERS, PROP_TIMEOUT,
+    "credential=/run/broch-provided-name/credential", "hash=/run/broch-provided-name-hash/sha256",
+    'rm -f "$$hash"', "caddy reload --config /etc/caddy/Caddyfile --force",
+)
+# Each volume has one writer, and no other service mounts either: a server that is broken into cannot
+# plant a link where root writes, and nothing else reads the credential.
+PROVIDED_VOLUMES = ("provided_name", "provided_name_hash")
+PROVIDED_MOUNTS = {
+    "broch": {"provided_name:/var/lib/broch/provided-name", "provided_name_hash:/var/lib/broch/provided-name-hash:ro"},
+    "caddy": {"provided_name:/run/broch-provided-name:ro", "provided_name_hash:/run/broch-provided-name-hash"},
+}
+PROVIDED_ENV = {
+    "API__PROVIDEDNAMERETRYSECRET": "${BROCH_PROVIDED_NAME_RETRY_SECRET:-}",
+    "API__PROVIDEDNAMERECOVERYCODE": "${BROCH_PROVIDED_NAME_RECOVERY_CODE:-}",
+    "API__PROVIDEDNAMERECOVERYLICENSEKEY": "${BROCH_PROVIDED_NAME_RECOVERY_LICENSE_KEY:-}",
+}
+provided_before = len(errors)
+modules = set()
+for d in DDNS_DIRS:
+    label = f"{d}/docker-compose.yml"
+    text = read(f"{REPO}/docker-compose/{d}/docker-compose.yml")
+    declared = mapping(load_yaml(text, label).get("volumes") or {}, f"{label} volumes")
+    services = compose_services(text, label)
+    start = script(services.get("caddy") or {}, "command") or ""
+    for part in PROVIDED_SCRIPT:
+        if part not in start:
+            errors.append(f"{label}: caddy's start script lacks `{part}` (a hostname under on-broch.io would get no certificate)")
+    for name, service in services.items():
+        mounts = {v for v in short_volumes(service, label, name) if v.split(":", 1)[0] in PROVIDED_VOLUMES}
+        want = PROVIDED_MOUNTS.get(name, set())
+        if mounts != want:
+            errors.append(f"{label}: {name} mounts {sorted(mounts)} of the provided-name volumes, expected {sorted(want)}")
+    for volume in PROVIDED_VOLUMES:
+        if volume not in declared:
+            errors.append(f"{label}: the volume {volume} is not declared")
+    for key, value in PROVIDED_ENV.items():
+        if env_value(services.get("broch") or {}, key) != value:
+            errors.append(f"{label}: broch must set {key} to {value}")
+    caddyfile = [line.strip() for line in read(f"{REPO}/docker-compose/{d}/Caddyfile").splitlines()]
+    if SITE_TLS_IMPORT not in caddyfile or "import /etc/caddy/tls.caddy" in caddyfile:
+        errors.append(f"{d}/Caddyfile: the site must `{SITE_TLS_IMPORT}`, never tls.caddy itself (the start script picks)")
+    pinned = ACMEPROXY.findall(dockerfile_code(d))
+    if len(pinned) != 1:
+        errors.append(f"{d}/Caddy.Dockerfile: must compile in acmeproxy once, at a pinned version")
+    modules.update(pinned)
+if len(modules) > 1:
+    errors.append(f"the Caddy.Dockerfiles pin different acmeproxy versions: {sorted(modules)}")
+# The own-certificate stack's Caddy gets no certificate, so its server refuses such a hostname.
+entrypoint = " ".join(map(str, sequence((byo.get("broch") or {}).get("entrypoint"), "with-postgres-byo-cert: broch entrypoint")))
+if "*.on-broch.io)" not in entrypoint or 'exec dotnet Broch.Api.dll "$$@"' not in entrypoint:
+    errors.append("with-postgres-byo-cert/docker-compose.yml: broch must refuse a hostname under on-broch.io, then start the server")
+if len(errors) == provided_before:
+    notes.append("on-broch.io hostnames: snippet, reload loop, volumes, settings and acmeproxy agree in both Caddy stacks; "
+                 "the own-certificate stack refuses them")
+
+
+# --- 9. The Compose installer: each provider it offers, and each setting it writes -------------------
+# It copies the fragments and .env.example rather than typing them again, so what can drift is its table
+# of providers and the names it sets.
+INSTALLER_OWN = {"BROCH_WILDCARD_HOSTNAME", "BROCH_ACCESS_DOMAIN", "BROCH_PUBLIC_IP", "BROCH_PROVIDED_NAME_RETRY_SECRET",
+                 "CADDY_ACME_EMAIL", "BROCH_MASTER_KEY", "POSTGRES_PASSWORD", "BROCH_VERSION"}
+installer_before = len(errors)
+INSTALLER = f"{REPO}/docker-compose/installer/install.py"
+spec = importlib.util.spec_from_file_location("broch_installer", INSTALLER)
+installer = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(installer)
+offered = {fragment: frozenset(key for key, _, _ in settings) for _, fragment, settings in installer.PROVIDERS}
+want_offered = {fragment: keys for fragment, (_, keys) in CATALOG.items()}
+if offered != want_offered:
+    errors.append(f"installer/install.py: PROVIDERS asks {({f: sorted(k) for f, k in offered.items()})}, but the fragments need "
+                  f"{({f: sorted(k) for f, k in want_offered.items()})}")
+installer_txt = read(INSTALLER)
+for key in sorted(INSTALLER_OWN):
+    if f'"{key}"' not in installer_txt or f"${{{key}:" not in read(WP):
+        errors.append(f"installer/install.py: sets {key}, which with-postgres/docker-compose.yml must read by that name")
+challenge = next(part for part in PROVIDED_SCRIPT if part.startswith("https://"))
+if not installer.AVAILABILITY.startswith(challenge.removesuffix("challenge") + "availability?"):
+    errors.append(f"installer/install.py: asks for a label at {installer.AVAILABILITY}, but Caddy's challenges go to {challenge}")
+if len(errors) == installer_before:
+    notes.append(f"the installer offers every fragment with its env keys, and its {len(INSTALLER_OWN)} other settings reach the stack")
 
 
 # --- report ----------------------------------------------------------------------------------

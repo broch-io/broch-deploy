@@ -13,6 +13,8 @@
     "  <accessSubdomain>.<dnsZone>, and the zone is an input), so the value differs between cases; the key is still",
     "  declared fixed (the template supplies it itself) but, instead of being the same in every case, it must in every",
     "  render be a subdomain of the value the case gave the `from` input (a blank or unrelated value fails).",
+    "- deploy_time: {key: {value, why}} for fixed keys whose value only the deploy knows (a VM's public address): Broch",
+    "  judges `value` in its place, and the check fails if the template stops sending a deploy-time value there.",
     "- secret_inputs: settings the template passes from an input as a secret reference (not in what it renders).",
     "  deploy-lint is what proves those references are wired.",
     "- generated: keys the template generates itself (accounted for, but no remaining kind renders a generator).",
@@ -55,6 +57,7 @@
         "BROCH_MASTER_KEY": "BROCH_MASTER_KEY",
         "Api:WildcardHostname": "BROCH_WILDCARD_HOSTNAME",
         "Api:AccessDomainName": "BROCH_ACCESS_DOMAIN",
+        "Api:PublicIp": "BROCH_PUBLIC_IP",
         "BROCH_SETUP_TOKEN": "BROCH_SETUP_TOKEN"
       },
       "base_vars": {
@@ -138,8 +141,15 @@
       "secret_inputs": {},
       "fixed": [
         "Database:Provider",
-        "Api:AccessDomainName"
+        "Api:AccessDomainName",
+        "Api:PublicIp"
       ],
+      "deploy_time": {
+        "Api:PublicIp": {
+          "value": "203.0.113.10",
+          "why": "The stack's Elastic IP, which AWS allocates during the deploy."
+        }
+      },
       "derived_from_inputs": {
         "Api:AccessDomainName": {
           "from": "Api:WildcardHostname",
@@ -182,6 +192,7 @@
         "Api:WildcardHostname": "BROCH_WILDCARD_HOSTNAME",
         "ConnectionStrings:BrochConnection": "BROCH_DB_CONNECTION_STRING",
         "Api:AccessDomainName": "BROCH_ACCESS_DOMAIN",
+        "Api:PublicIp": "BROCH_PUBLIC_IP",
         "BROCH_SETUP_TOKEN": "BROCH_SETUP_TOKEN"
       },
       "base_vars": {
@@ -198,8 +209,15 @@
       "secret_vault": "kvName",
       "fixed": [
         "Database:Provider",
-        "Api:AccessDomainName"
+        "Api:AccessDomainName",
+        "Api:PublicIp"
       ],
+      "deploy_time": {
+        "Api:PublicIp": {
+          "value": "203.0.113.10",
+          "why": "The VM's static public IP address, which Azure allocates during the deploy."
+        }
+      },
       "derived_from_inputs": {
         "Api:AccessDomainName": {
           "from": "Api:WildcardHostname",

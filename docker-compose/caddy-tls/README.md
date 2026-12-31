@@ -17,8 +17,11 @@ re-typing the block:
 any target drifts from these files — so a change here must be reflected everywhere, and vice versa.
 
 Two Route 53 variants exist on purpose: `route53.caddy` (explicit `{env.AWS_*}` keys, for a
-docker-direct / bicep deploy) and `route53-iam.caddy` (bare `dns route53`, for the AWS VM appliance
-whose instance role supplies credentials via IMDS).
+docker-direct / bicep deploy) and `route53-iam.caddy` (bare `dns route53`, for the AWS VM template
+and a Compose install on EC2, where the instance role supplies credentials via IMDS).
+
+A hostname under `on-broch.io`, which Broch provides, uses none of these: the `caddy` service's start
+script in the two Compose files writes its own `acmeproxy` block instead of importing `tls.caddy`.
 
 The providers are Cloudflare, Azure DNS (managed identity or service principal) and Route 53. For a
 zone hosted elsewhere, delegate a subdomain to one of them.

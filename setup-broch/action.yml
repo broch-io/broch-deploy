@@ -81,8 +81,8 @@ runs:
         # The CLI this Action installs: the Broch version this repository pins in
         # scripts/BROCH_VERSION. scripts/bump-broch-version.py rewrites both lines; never edit
         # them by hand.
-        BROCH_CLI_VERSION: "2.1.3"
-        BROCH_CLI_INTEGRITY: "sha512-LZDzPhstIHuSL0osZQVPKhKkktg3HeiawpCe1xRW2bC+iHZCY+Om9iVXsRihCJUPW2/OrI2+AUIYAz6LH0VJXg=="
+        BROCH_CLI_VERSION: "2.2.0"
+        BROCH_CLI_INTEGRITY: "sha512-+5ie6Q6+7ctFHw7iwd9kMvptdr3V9xSxgSRE+i46e/GgqD5SH1u1YpRLuS7BxDds0xfzpDCD1Ig9u+25HL4N5A=="
         SERVER_URL: ${{ inputs.server-url }}
         AUDIENCE: ${{ inputs.audience }}
         # Exits 0 on Node.js 22.19 or later; the same text in both steps.

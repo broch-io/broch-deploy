@@ -1,7 +1,7 @@
 # setup-broch
 
 A GitHub Action that installs the Broch CLI and points it at your Broch server, so a GitHub
-Actions job can use Developer Access and Share as a **workload**: it signs in with the job's own
+Actions job can use Access and Share as a **workload**: it signs in with the job's own
 GitHub OIDC token, with no stored Broch credential or provider secret.
 
 ```yaml
@@ -16,7 +16,7 @@ jobs:
           server-url: https://broch.example.com
 ```
 
-For Developer Access, start from the workflow your Broch server generates for a GitHub
+For Access, start from the workflow your Broch server generates for a GitHub
 workload's Access policy (your Broch administrator can copy it from the policy): it names this
 Action at your server's version with your server's values, and waits until every service it
 connects to is reachable before a later step uses it.

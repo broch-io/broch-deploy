@@ -56,8 +56,8 @@ param acmeEmail = 'ops@example.com'
 param dnsProvider = 'Cloudflare'
 param cloudflareApiToken = '<cloudflare-zone-dns-token>' // Zone:Read + DNS:Edit; prefer --parameters
 // Azure DNS (zone in this subscription; dnsZoneResourceGroup is required) — managed identity. The
-// template grants it DNS Zone Contributor, which needs Owner/UAA; with only Contributor, use the
-// service principal below:
+// template grants it DNS Zone Contributor, which needs Owner, or Contributor plus User
+// Access Administrator; with only Contributor, use the service principal below:
 // param dnsProvider          = 'AzureDns'
 // param dnsZoneResourceGroup = '<dns-zone-resource-group>'
 // Azure DNS — service principal (Contributor is enough; pre-grant the SP on the zone):
@@ -84,7 +84,7 @@ param cloudflareApiToken = '<cloudflare-zone-dns-token>' // Zone:Read + DNS:Edit
 // --- Optional ---
 // param vmSize   = 'Standard_B2ps_v2' // ARM64; check family quota/availability in your region
 // param imageSku = 'server-arm64'     // required with an ARM64 vmSize
-// param brochVersion = '2.1.3'     // defaults to a concrete pinned version; used when the VM is created or
+// param brochVersion = '2.2.0'     // defaults to a concrete pinned version; used when the VM is created or
 //                                    // recreated. Upgrade a running VM in place (README "Pulling a new Broch image").
 // Private pre-release/beta image — server/username default to GHCR, so set only the token:
 // param brochImage = 'ghcr.io/broch-io/broch-beta'
