@@ -40,7 +40,7 @@ services:
     # New releases of this template bump this default; override BROCH_VERSION=latest to float.
     # BROCH_IMAGE overrides the repo for a private mirror or a pre-release/beta image
     # (set the registry login in your .env / deploy if it's private).
-    image: ${BROCH_IMAGE:-ghcr.io/broch-io/broch}:${BROCH_VERSION:-2.1.3}
+    image: ${BROCH_IMAGE:-ghcr.io/broch-io/broch}:${BROCH_VERSION:-2.2.0}
     restart: unless-stopped
     # In netns's network namespace: no ports or network of its own (see netns).
     network_mode: service:netns
@@ -53,10 +53,11 @@ services:
       # setting is needed.
       ASPNETCORE_URLS: http://localhost:8080
       API__WILDCARDHOSTNAME: ${BROCH_WILDCARD_HOSTNAME:?set BROCH_WILDCARD_HOSTNAME in .env}
-      # Public IP broch advertises for auto-DNS (seeded at deploy, else detected). See with-postgres.
+      # Public IP broch advertises for auto-DNS (seeded at deploy, else detected). Required for a
+      # hostname under on-broch.io. See with-postgres.
       API__PUBLICIP: ${BROCH_PUBLIC_IP:-}
       BROCH_MASTER_KEY: ${BROCH_MASTER_KEY:?set BROCH_MASTER_KEY in .env, at least 32 bytes (openssl rand -base64 48)}
-      # Developer Access (optional; empty BROCH_ACCESS_DOMAIN leaves it off). Broch reads its Access
+      # Access (optional; empty BROCH_ACCESS_DOMAIN leaves it off). Broch reads its Access
       # domain only from here, never from the app.
       # The certificate for *.<domain> comes from the access-cert service below, which copies the one
       # Caddy issues into the access_cert volume; Broch re-reads the files while used after a renewal
@@ -64,11 +65,20 @@ services:
       API__ACCESSDOMAINNAME: ${BROCH_ACCESS_DOMAIN:-}
       API__ACCESSCERTFILE: ${BROCH_ACCESS_DOMAIN:+/run/broch-access-cert/fullchain.pem}
       API__ACCESSKEYFILE: ${BROCH_ACCESS_DOMAIN:+/run/broch-access-cert/privkey.pem}
+      # Which kind of install this is. It only picks the steps Configuration → Access shows when an
+      # Access check fails. The VM appliances set it in their .env; leave it unset here (= compose).
+      API__DEPLOYMENTKIND: ${BROCH_DEPLOYMENT:-}
       # Sign-in is set up in the app. A fresh install starts in sign-in setup: the server writes
       # a one-time setup token to /app/broch-setup-token (read it with
       # `docker compose exec broch cat /app/broch-setup-token`), or uses BROCH_SETUP_TOKEN when
-      # .env sets one. A license is activated in-app (Admin → License), not here. See README.
+      # .env sets one. A license is activated in-app (Configuration → License), not here. See README.
       BROCH_SETUP_TOKEN: ${BROCH_SETUP_TOKEN:-}
+      # Only for a hostname under on-broch.io, a name Broch provides (see .env.example); ignored, and
+      # left empty, with a hostname of your own. The retry secret enrolls the name. The other two are
+      # set together, and only to recover a name with a code from Broch support.
+      API__PROVIDEDNAMERETRYSECRET: ${BROCH_PROVIDED_NAME_RETRY_SECRET:-}
+      API__PROVIDEDNAMERECOVERYCODE: ${BROCH_PROVIDED_NAME_RECOVERY_CODE:-}
+      API__PROVIDEDNAMERECOVERYLICENSEKEY: ${BROCH_PROVIDED_NAME_RECOVERY_LICENSE_KEY:-}
       DATABASE__PROVIDER: PostgreSQL
       # Connection string points at your external DB. Use SSL Mode=VerifyFull: it
       # encrypts AND authenticates the server (certificate chain + hostname).
@@ -83,6 +93,11 @@ services:
       - "10443"
     volumes:
       - access_cert:/run/broch-access-cert:ro
+      # With a hostname under on-broch.io: the credential Broch writes for Caddy, and the hash of the
+      # one Caddy has loaded. Each volume has one writer, and no other service mounts either. Empty
+      # with a hostname of your own.
+      - provided_name:/var/lib/broch/provided-name
+      - provided_name_hash:/var/lib/broch/provided-name-hash:ro
       # CA certificates for verifying the database server (read-only; public certs,
       # not secrets). Created empty if absent; the AWS VM appliance places the
       # Amazon RDS CA bundle here.
@@ -119,7 +134,7 @@ services:
     # scripts/bump-broch-version.py moves this tag with BROCH_VERSION.
     # Escape hatch for an unlisted DNS provider: comment out `image:` and
     # uncomment the `build:` block to compile from the local Caddy.Dockerfile.
-    image: ghcr.io/broch-io/broch-caddy:2.1
+    image: ghcr.io/broch-io/broch-caddy:2.2
     # build:
     #   context: .
     #   dockerfile: Caddy.Dockerfile
@@ -155,13 +170,28 @@ services:
       # them); used here only for Route 53 DNS, not for any other AWS service:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      # Developer Access: with a domain set, Caddy also issues *.<domain>, through tls.caddy's same
-      # DNS-01 credential (the domain must be in a zone that credential can edit). Nothing serves
-      # that name here: it resolves to 127.200.0.1 on developers' machines, where the broch CLI
+      # Access: with a domain set, Caddy also issues *.<domain>, through the same
+      # site-tls.caddy (with tls.caddy, the domain must be in a zone its credential can edit). Nothing
+      # serves that name here: it resolves to 127.200.0.1 on developers' machines, where the broch CLI
       # presents the certificate broch reads from the access-cert service.
       BROCH_ACCESS_DOMAIN: ${BROCH_ACCESS_DOMAIN:-}
-    # Writes the Access site block the Caddyfile imports, then runs Caddy as the image does. The block
-    # is empty (no Access ACME) when BROCH_ACCESS_DOMAIN is empty or is not a domain name separate
+    # Writes the two files the Caddyfile imports, then runs Caddy as the image does.
+    #
+    # site-tls.caddy, how Caddy gets its certificates: tls.caddy, unless the hostname is
+    # share.<label>.on-broch.io, a name Broch provides. Then Caddy sends its DNS challenges to Broch's
+    # licensing service, with the credential the broch service wrote, and tls.caddy is not used. The
+    # hostname alone decides. The ACME email stays in the Caddyfile's global options: in a tls block
+    # it would add a second certificate authority, and with it more challenges than the service allows.
+    # For such a name a loop also runs beside Caddy, which reads the credential only when it loads its
+    # configuration: the loop reloads Caddy once when it starts and whenever the credential changes,
+    # then writes the SHA-256 of the credential Caddy loaded for broch, which logs an error when it
+    # stays missing or wrong. A reload closes open tunnels (they reconnect), so nothing else causes one,
+    # except in the hour after the credential was written: until Caddy holds every certificate, it
+    # reloads every 10 minutes, since Caddy waits ever longer between its own attempts.
+    # (BROCH_CHALLENGE_URL is for tests only; nothing sets it here.)
+    #
+    # access.caddy, the Access site block:
+    # empty (no Access ACME) when BROCH_ACCESS_DOMAIN is empty or is not a domain name separate
     # from BROCH_WILDCARD_HOSTNAME (two site blocks for one name would stop Caddy, and Share with it).
     # SYNC: scripts/check-caddy-dns-sync.py keeps this script the same in every copy.
     command:
@@ -189,9 +219,53 @@ services:
           d=
         fi
         if [ -n "$$d" ]; then
-          printf '*.%s {\n\timport /etc/caddy/tls.caddy\n\tabort\n}\n' "$$d" > /etc/caddy/access.caddy
+          printf '*.%s {\n\timport /etc/caddy/site-tls.caddy\n\tabort\n}\n' "$$d" > /etc/caddy/access.caddy
         else
           : > /etc/caddy/access.caddy
+        fi
+        label=
+        case "$$s" in share.*.on-broch.io) label=$${s#share.}; label=$${label%.on-broch.io} ;; esac
+        case "$$label" in *[!a-z0-9-]*) label= ;; esac
+        if [ -z "$$label" ]; then
+          echo 'import /etc/caddy/tls.caddy' > /etc/caddy/site-tls.caddy
+        else
+          credential=/run/broch-provided-name/credential
+          hash=/run/broch-provided-name-hash/sha256
+          printf 'tls {\n\tdns acmeproxy %s {\n\t\tusername %s\n\t\tpassword {file.%s}\n\t}\n\tresolvers 1.1.1.1 8.8.8.8\n\tpropagation_timeout 300s\n}\n' \
+            "$${BROCH_CHALLENGE_URL:-https://api.broch.io/api/provided-names/challenge}" "$$label" "$$credential" > /etc/caddy/site-tls.caddy
+          have_certificates() {
+            for name in "$$s" "wildcard_.$$s" $${d:+"wildcard_.$$d"}; do
+              ls /data/caddy/certificates/*/"$$name"/"$$name".crt > /dev/null 2>&1 || return 1
+            done
+          }
+          rm -f "$$hash"
+          (
+            loaded= hashed= failed= tried=0
+            while sleep 5; do
+              # A hash that could not be written is written again on its own, with no reload, and logged once.
+              if [ "$$hashed" = "$$loaded" ]; then failed=
+              elif why=$$({ echo "$$loaded" > "$$hash.new" && mv -f "$$hash.new" "$$hash"; } 2>&1); then hashed=$$loaded failed=
+              elif [ -z "$$failed" ]; then failed=1; echo "provided name: could not write $$hash ($$why); trying again" >&2; fi
+              # Only a regular file with something in it: a lost one never replaces what Caddy loaded.
+              if [ ! -f "$$credential" ] || [ -L "$$credential" ] || [ ! -s "$$credential" ]; then continue; fi
+              # Hashed before the reload, so a change during the reload causes another one.
+              sum=$$(sha256sum < "$$credential") || continue
+              sum=$${sum%% *}
+              now=$$(date +%s)
+              if [ "$$sum" = "$$loaded" ]; then
+                written=$$(stat -c %Y "$$credential") || continue
+                if [ $$((now - written)) -ge 3600 ] || [ $$((now - tried)) -lt 600 ] || have_certificates; then continue; fi
+              fi
+              tried=$$now
+              # --force: the configuration itself has not changed, and Caddy would skip the reload.
+              if ! caddy reload --config /etc/caddy/Caddyfile --force; then
+                echo "provided name: Caddy did not reload" >&2
+              elif [ "$$sum" != "$$loaded" ]; then
+                loaded=$$sum
+                echo "provided name: Caddy loaded the credential for $$s"
+              fi
+            done
+          ) &
         fi
         exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     volumes:
@@ -202,8 +276,12 @@ services:
       - ./dynamic-dns.caddy:/etc/caddy/dynamic-dns.caddy:ro
       - caddy_data:/data
       - caddy_config:/config
+      # With a hostname under on-broch.io (see the command above): the credential, which only broch
+      # writes, and the hash, which only Caddy's loop writes.
+      - provided_name:/run/broch-provided-name:ro
+      - provided_name_hash:/run/broch-provided-name-hash
 
-  # Developer Access certificate bridge. Caddy keeps the *.<BROCH_ACCESS_DOMAIN> certificate it
+  # Access certificate bridge. Caddy keeps the *.<BROCH_ACCESS_DOMAIN> certificate it
   # issues in caddy_data, readable only by root; this copies the certificate and key into the
   # access_cert volume (group 10443, key 0640) that broch mounts read-only, once a minute when they
   # change: the key, then the chain, each replaced atomically (a pass that lands mid-renewal is put
@@ -218,7 +296,7 @@ services:
   # SYNC: scripts/check-caddy-dns-sync.py keeps this script the same in every copy.
   access-cert:
     # The Caddy image, for its shell: nothing else is pulled.
-    image: ghcr.io/broch-io/broch-caddy:2.1
+    image: ghcr.io/broch-io/broch-caddy:2.2
     restart: unless-stopped
     # A minimal init as PID 1, so a stop or recreate ends the shell at once instead of after 10 s.
     init: true
@@ -233,7 +311,7 @@ services:
         s=$$(printf '%s' "$${BROCH_WILDCARD_HOSTNAME:-}" | tr 'A-Z' 'a-z')
         case "$$d" in
           '')
-            echo "access-cert: BROCH_ACCESS_DOMAIN is empty, so Developer Access is off; nothing to copy"
+            echo "access-cert: BROCH_ACCESS_DOMAIN is empty, so Access is off; nothing to copy"
             rm -f /out/privkey.pem /out/fullchain.pem /out/.privkey.tmp /out/.fullchain.tmp
             exec sleep 2147483647 ;;
           *[!a-z0-9.-]* | .* | *. | *..* | -* | *.-* | *-.* | *-)
@@ -287,4 +365,6 @@ volumes:
   caddy_data:
   caddy_config:
   access_cert:
+  provided_name:
+  provided_name_hash:
   logs:

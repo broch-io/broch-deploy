@@ -71,9 +71,15 @@ A fresh install starts in sign-in setup: set up sign-in in the app with the one-
 
 A wrong master key: from Broch 2.2.0, a `BROCH_MASTER_KEY` that does not match the database (for example a new `.env` on an existing database) leaves everything stored as it is and shows only a message saying so. See [A wrong master key](../with-postgres/README.md#a-wrong-master-key), which applies here unchanged, except that the database backup before the lost-key command, and any restore of it, uses your provider's tools (this variant has no backup script, so no saved copy of `.env`); after a restore, put the original key in `.env` and run `docker compose up -d` as there.
 
-## Developer Access (optional)
+## A hostname under on-broch.io (optional)
 
-Set `BROCH_ACCESS_DOMAIN` in `.env` and create `*.<that domain> A 127.200.0.1`; Caddy issues the certificate and the `access-cert` service hands it to broch, exactly as in [`../with-postgres/`](../with-postgres/README.md#developer-access-optional).
+Instead of a hostname in your own DNS, Broch 2.2.0 or later can use `share.<label>.on-broch.io`, a name Broch provides, with no DNS provider or DNS credential. It works exactly as in [`../with-postgres/`](../with-postgres/README.md#a-hostname-under-on-broch-io), with the same `.env` settings, except that to move the server you stop the old host's stack for good (`sudo systemctl disable --now broch-compose.service` if you installed the boot unit, then `docker compose down`), then point the new host at the same database, with the same `BROCH_MASTER_KEY` and `BROCH_PROVIDED_NAME_RETRY_SECRET` (needed until a license is activated) and the new address in `BROCH_PUBLIC_IP`. If the log says your own name is taken or reserved, Broch runs on another database than before: check `BROCH_DB_CONNECTION_STRING` first. If the database is lost, restore it with your provider's tools. Without a backup, follow "The database is lost" in [`../with-postgres/`](../with-postgres/README.md#a-hostname-under-on-broch-io): once a license has activated the name, that takes a recovery code from support.
+
+<a id="developer-access-optional"></a>
+
+## Access (optional)
+
+Set `BROCH_ACCESS_DOMAIN` in `.env` and create `*.<that domain> A 127.200.0.1` (Broch creates it for a name under on-broch.io); Caddy issues the certificate and the `access-cert` service hands it to broch, exactly as in [`../with-postgres/`](../with-postgres/README.md#developer-access-optional).
 
 ## Scaling
 
@@ -103,9 +109,11 @@ mkdir -p db-ca
 curl -fsSL -o db-ca/rds-global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 ```
 
-The [AWS VM appliance](../../cloudformation/aws-vm/) ships this bundle for you (at `/opt/broch/db-ca/rds-global-bundle.pem` on the instance).
+The [AWS VM template](../../cloudformation/aws-vm/) ships this bundle for you (at `/opt/broch/db-ca/rds-global-bundle.pem` on the instance).
 
 ## Lifecycle
+
+> **There is no upgrade from Broch 1.x.** Broch 2.x does not start on a database a 1.x server created, and changes nothing in it: install 2.x on a new, empty database. For another major version later, follow the upgrade steps in its release notes.
 
 ```sh
 docker compose up -d               # Start
@@ -134,4 +142,4 @@ Broch's log files, when you turn the log file on in the admin app, go in the `<p
 
 ## When to graduate from this example
 
-When you'd rather deploy the VM, its managed Postgres and its secrets in one step → the VM appliances [`../../bicep/azure-vm/`](../../bicep/azure-vm/) (Postgres Flexible Server, Key Vault) or [`../../cloudformation/aws-vm/`](../../cloudformation/aws-vm/) (RDS, Secrets Manager). Broch still runs as one replica there.
+When you'd rather deploy the VM, its managed Postgres and its secrets in one step → the VM templates [`../../bicep/azure-vm/`](../../bicep/azure-vm/) (Postgres Flexible Server, Key Vault) or [`../../cloudformation/aws-vm/`](../../cloudformation/aws-vm/) (RDS, Secrets Manager). Broch still runs as one replica there.

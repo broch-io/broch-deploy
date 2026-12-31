@@ -105,19 +105,24 @@ var checkedDnsZone = empty(trim(dnsZone))
   ? fail('dnsZone must not be only spaces.')
   : length(filter(split(trim(dnsZone), '.'), l => !empty(l))) < 2
   ? fail('dnsZone must be a domain of at least two labels, such as example.com.')
-  : dnsZone
+  // Broch provides the names under on-broch.io, and this template does not support them.
+  : endsWith('.${toLower(trim(dnsZone))}', '.on-broch.io')
+  ? fail('dnsZone must be a domain of your own: this template does not support a name under on-broch.io.')
+  // Trimmed and in lower case, like every name below, so cloud-init (which compares them as shell
+  // strings) sees the spelling the checks measured.
+  : toLower(trim(dnsZone))
 
 @description('Must not be blank. Subdomain of dnsZone that hosts the public tunnel URLs. Default "broch" → Broch serves broch.<dnsZone> and *.broch.<dnsZone>. Broch does not run at the zone apex. Usually a single label; a dotted value (e.g. "a.b") is accepted for a deeper subdomain.')
 @minLength(1)
 param shareSubdomain string = 'broch'
 
 // Broch refuses a Share hostname that is a registrable domain (the zone apex), so a blank one is refused here.
-var checkedShareSubdomain = empty(trim(shareSubdomain)) ? fail('shareSubdomain is required and must not be only spaces: Broch does not run at the zone apex.') : shareSubdomain
+var checkedShareSubdomain = empty(trim(shareSubdomain)) ? fail('shareSubdomain is required and must not be only spaces: Broch does not run at the zone apex.') : toLower(trim(shareSubdomain))
 
-@description('Developer Access. Subdomain of dnsZone that Developer Access names endpoints under: "access" (the default) gives db.access.<dnsZone> and so on. Required: choose it now, because it is fixed at install and cannot be changed afterwards from the app (the README says how an operator changes it on a running VM). It must differ from shareSubdomain and sit neither under nor above it. The record *.<accessSubdomain>.<dnsZone> A 127.200.0.1 resolves to each developer\'s own machine, never to this VM: with dnsAutoRecords=Auto and an Azure DNS provider this deployment creates it; otherwise create it yourself (the accessDnsHint output prints it). Caddy issues the *.<accessSubdomain>.<dnsZone> certificate with the dnsProvider credential, so that credential must reach a zone that holds the Access names (see dnsZoneName).')
+@description('Developer Access. Subdomain of dnsZone that Developer Access names endpoints under: "access" (the default) gives db.access.<dnsZone> and so on. Required: choose it now, because it is fixed at install and cannot be changed afterwards from the app (the README says how an operator changes it on a running VM). It must differ from shareSubdomain and sit neither under nor above it. The record *.<accessSubdomain>.<dnsZone> A 127.200.0.1 resolves to each developer\'s own machine, never to this VM: with dnsAutoRecords=Auto and an Azure DNS provider this deployment creates it; otherwise create it yourself (the accessDnsHint output prints it). Give two installs in one DNS zone different values: with the same one they would share that record and the certificate name. Caddy issues the *.<accessSubdomain>.<dnsZone> certificate with the dnsProvider credential, so that credential must reach a zone that holds the Access names (see dnsZoneName).')
 param accessSubdomain string = 'access'
 
-@description('Advanced. The Azure DNS zone that actually OWNS the records, when it differs from dnsZone, e.g. dnsZone=corp.example.com while the Azure zone is example.com. Leave EMPTY (default) when dnsZone IS the Azure DNS zone. It must hold BOTH the Share host (<shareSubdomain>.<dnsZone>) and the Access domain (<accessSubdomain>.<dnsZone>): a zone delegated for the Share subdomain alone is refused, because the DNS credential only reaches that zone. When set, auto-DNS writes the A records into THIS zone and derives the record labels as the host relative to it. With an Azure DNS provider and dnsAutoRecords=Auto the zone named here (or dnsZone) must exist as an Azure DNS zone in dnsZoneResourceGroup, because the template writes the Access record there. The Azure Marketplace wizard fills this from the DNS zone you pick.')
+@description('Advanced. The Azure DNS zone that actually OWNS the records, when it differs from dnsZone, e.g. dnsZone=corp.example.com while the Azure zone is example.com. Leave EMPTY (default) only when dnsZone IS the Azure DNS zone. REQUIRED when the Azure zone is a parent of dnsZone: left empty there, with dnsAutoRecords=Auto, the Access record fails after the VM exists, and to add it afterwards you must delete the VM and deploy again. It must hold BOTH the Share host (<shareSubdomain>.<dnsZone>) and the Access domain (<accessSubdomain>.<dnsZone>): a zone delegated for the Share subdomain alone is refused, because the DNS credential only reaches that zone. When set, auto-DNS writes the A records into THIS zone and derives the record labels as the host relative to it. With an Azure DNS provider and dnsAutoRecords=Auto the zone named here (or dnsZone) must exist as an Azure DNS zone in dnsZoneResourceGroup, because the template writes the Access record there. The Azure Marketplace wizard fills this from the DNS zone you pick.')
 param dnsZoneName string = ''
 
 // --- TLS. Caddy issues and renews every certificate (the Share host + wildcard, and the Access
@@ -129,7 +134,7 @@ param dnsZoneName string = ''
   'AzureDnsServicePrincipal'
   'Route53'
 ])
-@description('DNS-01 provider Caddy issues the certificates with. AzureDns uses the VM\'s managed identity and the template auto-grants it DNS Zone Contributor (needs Owner/UAA on the zone RG). Every other provider authenticates with a credential you supply, so no role assignment is made. With an Azure DNS provider and dnsAutoRecords=Auto the template also writes the Developer Access record into the zone\'s resource group, so the deployer needs permission to write DNS record sets there (Contributor on that resource group is enough for AzureDnsServicePrincipal).')
+@description('DNS-01 provider Caddy issues the certificates with. AzureDns uses the VM\'s managed identity and the template auto-grants it DNS Zone Contributor (needs Owner, or Contributor plus User Access Administrator, on the zone RG). Every other provider authenticates with a credential you supply, so no role assignment is made. With an Azure DNS provider and dnsAutoRecords=Auto the template also writes the Developer Access record into the zone\'s resource group, so the deployer needs permission to write DNS record sets there (Contributor on that resource group is enough for AzureDnsServicePrincipal).')
 param dnsProvider string = 'Cloudflare'
 
 // --- Automatic DNS records. Auto = the appliance creates + maintains the apex + wildcard
@@ -154,8 +159,8 @@ param azureTenantId string = ''
 @description('Service-principal (app registration) client ID, pre-granted DNS Zone Contributor on the zone — dnsProvider=AzureDnsServicePrincipal.')
 param azureClientId string = ''
 
-@description('Broch server image tag the VM is created with. Defaults to a concrete pinned version (NOT latest) so a recreated VM never silently rolls the database across an EF-migration boundary; new releases of this template bump this default. It takes effect only when the VM is created or recreated: it is part of the VM\'s boot configuration (customData), which Azure will not change on an existing VM, so a redeploy over a live VM that changes it is rejected (PropertyChangeNotAllowed). Upgrade a running VM in place instead (README, "Pulling a new Broch image"). Recreating an existing installation? Enter the version it currently runs, because a newer version migrates the database irreversibly. The Redeploy button on the prior deployment pre-fills the version that deployment used; if you have upgraded in place since, enter the version you upgraded to. 2.1.0 or later is required: sign-in is set up in the app.')
-param brochVersion string = '2.1.3'
+@description('Broch server image tag the VM is created with. Defaults to a concrete pinned version (NOT latest) so a recreated VM never silently rolls the database across an EF-migration boundary; new releases of this template bump this default. It takes effect only when the VM is created or recreated: it is part of the VM\'s boot configuration (customData), which Azure will not change on an existing VM, so a redeploy over a live VM that changes it is rejected (PropertyChangeNotAllowed). Upgrade a running VM in place instead, within one major version (README, "Pulling a new Broch image"). There is no upgrade from 1.x. Recreating an existing installation? Enter the version it currently runs, because a newer version migrates the database irreversibly. The Redeploy button on the prior deployment pre-fills the version that deployment used; if you have upgraded in place since, enter the version you upgraded to. 2.1.0 or later is required: sign-in is set up in the app.')
+param brochVersion string = '2.2.0'
 
 @description('Broch server image repository (no tag). Default is the public image. Override for a private mirror or a pre-release/beta image you have been granted access to — set the registry* params below for the pull credential.')
 param brochImage string = 'ghcr.io/broch-io/broch'
@@ -166,7 +171,7 @@ param registryServer string = 'ghcr.io'
 @description('Registry login username — defaults to a value GHCR accepts with a valid token. Only used when registryPassword is set.')
 param registryUsername string = 'broch'
 
-@description('CIDR allowed to reach SSH (port 22). Empty (default) creates NO inbound SSH rule — the box is managed via `az vm run-command` / Azure Serial Console, the secure default. Set a CIDR (e.g. your admin network) to allow SSH break-glass.')
+@description('CIDR allowed to reach SSH (port 22). Empty (default) creates NO inbound SSH rule — the box is managed via `az vm run-command` / Azure Serial Console, the secure default. Set an IPv4 address or an IPv4 CIDR (e.g. your admin network, 203.0.113.0/24) to allow SSH break-glass. A range ending in /0 opens SSH to the whole internet; without adminSshPublicKey, anyone can then try the password.')
 param sshAllowedCidr string = ''
 
 @description('Internal — do not set. Entropy for the generated break-glass VM password (used only when no SSH key is supplied).')
@@ -281,7 +286,13 @@ var selectedCompose = databaseMode == 'Local' ? composeLocal : composeExternal
 // lowercase/digit plus hyphens (which Azure counts as special); appending an uppercase letter
 // and a digit guarantees the third class — without a password-shaped literal that trips
 // secret scanners (the entropy is the GUID, not the suffix).
-var usePassword = empty(adminSshPublicKey)
+var usePassword = empty(trim(adminSshPublicKey))
+// The key types an Azure Linux VM takes: RSA and Ed25519, not ECDSA. Anything else would fail when the
+// VM is created. contains() on an array compares case-sensitively; startsWith() would ignore case.
+var sshKeyType = split(trim(adminSshPublicKey), ' ')[0]
+var checkedAdminSshPublicKey = usePassword || (contains(['ssh-ed25519', 'ssh-rsa'], sshKeyType) && contains(trim(adminSshPublicKey), ' '))
+  ? trim(adminSshPublicKey)
+  : fail('adminSshPublicKey must be an OpenSSH public key that starts with ssh-ed25519 or ssh-rsa (Azure VMs take no ECDSA key), or empty.')
 var generatedVmPassword = '${vmPasswordSeed}X9'
 // The Key Vault is now ALWAYS created: it holds the high-value deploy-time secrets (master key, DB
 // credential, setup token, DNS-01 tokens) that the VM's user-assigned managed identity reads at boot,
@@ -406,11 +417,11 @@ var cloudInitTokens = [
   // runtime — base64 is [A-Za-z0-9+/=] only, so a `$(...)`/backtick/quote in the value can't break
   // out of the shell. (The raw __WILDCARD_HOSTNAME__ above stays — it's the composed host, and it
   // only lands in the non-executed .env content, where it's inert.)
-  ['__DNS_ZONE_B64__', base64(dnsZone)]
-  ['__SHARE_SUBDOMAIN_B64__', base64(shareSubdomain)]
+  ['__DNS_ZONE_B64__', base64(checkedDnsZone)]
+  ['__SHARE_SUBDOMAIN_B64__', base64(checkedShareSubdomain)]
   // The zone auto-DNS actually writes into — dnsZone unless dnsZoneName was supplied. Empty
   // in the common case; the render falls back to dnsZone then, so existing deploys are unchanged.
-  ['__DNS_ZONE_NAME_B64__', base64(dnsZoneName)]
+  ['__DNS_ZONE_NAME_B64__', base64(accessAuthorityZone)]
   // The __AZURE_*__ token names are intentionally NOT renamed — they are internal
   // substitution placeholders. The .env var NAMES they populate were renamed to
   // AZURE_DNS_* in cloud-init.yaml; "correcting" this apparent mismatch breaks substitution.
@@ -450,7 +461,16 @@ var checkedCloudInit = length(base64(cloudInit)) >= 87381
 
 // SSH is opt-in: only when sshAllowedCidr is set. Empty (default) = no inbound 22 at all
 // (manage via `az vm run-command` / Serial Console). Default-closed beats the old `*`.
-var sshRules = empty(sshAllowedCidr) ? [] : [
+// An IPv4 address or CIDR only (this VM has no IPv6 address): a network security rule also takes '*'
+// and service tags such as 'Internet', which would open port 22 to the world without looking like it.
+// Bicep has no regex: strip the digits and expect only the dots and the slash left. Azure checks the
+// rest of the range.
+var sshCidr = trim(sshAllowedCidr)
+var sshCidrShape = string(reduce(split('0,1,2,3,4,5,6,7,8,9', ','), sshCidr, (cur, c) => replace(string(cur), c, '')))
+var checkedSshCidr = empty(sshCidr) || sshCidrShape == '...' || (sshCidrShape == '.../' && !endsWith(sshCidr, '/'))
+  ? sshCidr
+  : fail('sshAllowedCidr must be an IPv4 address or an IPv4 CIDR such as 203.0.113.0/24, or empty for no inbound SSH.')
+var sshRules = empty(checkedSshCidr) ? [] : [
   {
     name: 'SSH'
     properties: {
@@ -458,7 +478,7 @@ var sshRules = empty(sshAllowedCidr) ? [] : [
       direction: 'Inbound'
       access: 'Allow'
       protocol: 'Tcp'
-      sourceAddressPrefix: sshAllowedCidr
+      sourceAddressPrefix: checkedSshCidr
       sourcePortRange: '*'
       destinationAddressPrefix: '*'
       destinationPortRange: '22'
@@ -696,8 +716,9 @@ resource keyVault 'Microsoft.KeyVault/vaults@2025-05-01' = {
     // unconditional Key Vault Secrets User role assignment forced Owner/UAA on EVERY deploy. Bonus: access
     // policies are enforced by the vault directly, with no AAD-RBAC replication lag -- shrinking the
     // ~10-min propagation window the boot-fetch retry loop exists to survive (the loop stays as
-    // belt-and-suspenders). The break-glass vault (bgKeyVault) stays RBAC: its grant is conditional on
-    // adminObjectId, which the Marketplace never sets, so it does not raise the deploy floor.
+    // belt-and-suspenders). The break-glass vault (bgKeyVault) stays RBAC: its grant is made only
+    // when adminObjectId (optional, in the Marketplace wizard too) is set and there is no SSH key, so only such
+    // a deploy needs Owner/UAA for it.
     // TRADEOFF: accessPolicies/write is ALSO in Contributor, so anyone with Contributor on this RG can add
     // themselves to the policy and read these secrets. That is NOT a new exposure -- a Contributor already
     // has VM-level access (az vm run-command -> cat /opt/broch/.env) -- so the vault is not a boundary against
@@ -901,7 +922,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2025-04-01' = {
           publicKeys: [
             {
               path: '/home/${adminUsername}/.ssh/authorized_keys'
-              keyData: adminSshPublicKey
+              keyData: checkedAdminSshPublicKey
             }
           ]
         }
@@ -957,9 +978,9 @@ resource vm 'Microsoft.Compute/virtualMachines@2025-04-01' = {
 // Auto-grant the VM's managed identity "DNS Zone Contributor" on the DNS zone's resource group,
 // so Caddy's ACME DNS-01 works with NO manual post-deploy step. Scoped to the RG (Caddy is
 // configured with the RG, not a single zone — it finds the zone matching the hostname, which may be
-// any ancestor of it). Requires the deployer to have Owner / User Access Administrator on that RG; a
-// deployer with only
-// Contributor uses dnsProvider=AzureDnsServicePrincipal instead. RBAC propagation is eventual —
+// any ancestor of it). Requires the deployer to have Owner, or Contributor plus User Access
+// Administrator, on that RG; a deployer with only Contributor uses
+// dnsProvider=AzureDnsServicePrincipal instead. RBAC propagation is eventual —
 // Caddy retries issuance until the grant lands.
 module dnsRoleAssignment 'dns-role.bicep' = if (azureDnsManagedIdentity) {
   name: 'broch-dns-role'
@@ -976,8 +997,9 @@ module dnsRoleAssignment 'dns-role.bicep' = if (azureDnsManagedIdentity) {
 // accessDnsHint output prints it). The zone is dnsZoneName when it is set,
 // else dnsZone; checkedAccessDomain is always inside it
 // (checked above), so the record name is the Access domain with the zone cut off. The deployer needs
-// write access to dnsZoneResourceGroup: dnsProvider=AzureDns already needs Owner or User Access
-// Administrator there, and Contributor there covers a record set for AzureDnsServicePrincipal.
+// write access to dnsZoneResourceGroup: dnsProvider=AzureDns already needs Owner, or Contributor
+// plus User Access Administrator, there, and Contributor there covers a record set for
+// AzureDnsServicePrincipal.
 var accessRecordZone = toLower(trim(empty(trim(dnsZoneName)) ? dnsZone : dnsZoneName))
 var createsAccessRecord = usesAzureDns && dnsAutoRecords == 'Auto'
 module dnsAccessRecord 'dns-access-record.bicep' = if (createsAccessRecord) {
@@ -990,14 +1012,17 @@ module dnsAccessRecord 'dns-access-record.bicep' = if (createsAccessRecord) {
 }
 
 // Human-readable SSH state for the vmAccess output (extracted to avoid deeply-nested ternaries).
-var sshState = empty(sshAllowedCidr) ? 'closed' : 'limited to ${sshAllowedCidr}'
-var sshStateWithHint = empty(sshAllowedCidr) ? 'closed (set sshAllowedCidr to open it)' : 'limited to ${sshAllowedCidr}'
+// The prefix as a number, so /00 counts as /0 too; an address alone is a /32.
+var sshPrefix = contains(checkedSshCidr, '/') ? int(last(split(checkedSshCidr, '/'))) : 32
+var sshOpenState = sshPrefix == 0 ? 'OPEN TO THE WHOLE INTERNET (${checkedSshCidr})' : 'limited to ${checkedSshCidr}'
+var sshState = empty(checkedSshCidr) ? 'closed' : sshOpenState
+var sshStateWithHint = empty(checkedSshCidr) ? 'closed (set sshAllowedCidr to open it)' : sshOpenState
 
 // Cold-start expectation for the customer: the ARM deployment reports success several minutes
 // before the appliance is reachable (VM boot + image pull + DNS propagation + ACME issuance).
 // Surface it as an output so the portal shows it right when the customer is about to hit the URL,
 // so the first-boot wait is not misread as a failed deploy.
-output readiness string = 'First boot takes ~3-10 minutes: VM provisioning, container pulls, DNS propagation, and Let\'s Encrypt TLS issuance. https://${wildcardHostname} will not load until this finishes -- this is expected, not a failed deploy. It is ready when https://${wildcardHostname} opens. A message that the master key does not match the database means the key is wrong.'
+output readiness string = 'First boot takes ~3-10 minutes: VM provisioning, container pulls, DNS propagation, and Let\'s Encrypt TLS issuance. https://${wildcardHostname} will not load until this finishes -- this is expected, not a failed deploy. It is ready when https://${wildcardHostname} opens. From Broch 2.2.0, a message that the master key does not match the database means the key is wrong.'
 output publicIpAddress string = publicIp.properties.ipAddress
 output dnsHint string = dnsAutoRecords == 'Auto'
   ? 'dnsAutoRecords=Auto: the appliance creates and maintains the A records ${wildcardHostname} and *.${wildcardHostname} -> ${publicIp.properties.ipAddress} itself; there are none to create.'

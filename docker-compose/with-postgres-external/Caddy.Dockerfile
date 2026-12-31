@@ -10,7 +10,8 @@
 # https://github.com/orgs/caddy-dns/repositories and rebuild.
 #
 # This build must include caddy-dynamicdns and the supported DNS providers
-# (Cloudflare, Azure DNS, Route 53). The Caddyfile's global options block imports
+# (Cloudflare, Azure DNS, Route 53), and acmeproxy, at this version, for a hostname
+# under on-broch.io. The Caddyfile's global options block imports
 # dynamic-dns.caddy, which — in DnsAutoRecords=Auto — uses the `dynamic_dns` option
 # from caddy-dynamicdns; without that module compiled in, Caddy fails to parse the
 # global block and won't start.
@@ -21,7 +22,8 @@ RUN xcaddy build \
     --with github.com/caddy-dns/cloudflare \
     --with github.com/caddy-dns/azure \
     --with github.com/caddy-dns/route53 \
-    --with github.com/mholt/caddy-dynamicdns
+    --with github.com/mholt/caddy-dynamicdns \
+    --with github.com/caddy-dns/acmeproxy@v1.1.1
 
 FROM caddy:2
 

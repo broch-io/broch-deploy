@@ -41,8 +41,8 @@ Caddy and Broch share one network namespace, owned by the `netns` service, which
   - One cert with both as SANs is typical; two separate certs also works but requires Caddyfile edits
 - Routine to refresh those files before expiry (see [Renewal](#renewal))
 - An identity provider (Auth0, Entra ID, Okta, or any OIDC). Broch has no built-in local login; you set up sign-in in the app after the first start (see [Sign-in setup](../with-postgres/README.md#sign-in-setup), which applies here unchanged). See the [identity-provider guides](https://broch.io/docs/identity-providers/). Auth0 also needs an **API** (its Identifier is the audience you enter in the app), with the Broch application authorized for **User Access** on the API's **Application Access** tab — an API that requires that grant rejects every sign-in without it.
-- DNS A/AAAA records for the hostname **and** its wildcard (`broch.example.com` and `*.broch.example.com`; every tunnel URL is `<name>.broch.example.com`) pointing at this host's public IP
-- Optional: a Broch license — activated in-app after first sign-in (Admin → License). Buy at [broch.io/pricing](https://broch.io/pricing).
+- DNS A/AAAA records for the hostname **and** its wildcard (`broch.example.com` and `*.broch.example.com`; every Share URL is `<name>.broch.example.com`) pointing at this host's public IP
+- Optional: a Broch license — activated in-app after first sign-in (Configuration → License). Buy at [broch.io/pricing](https://broch.io/pricing).
 
 ## Setup
 
@@ -74,9 +74,11 @@ docker compose exec broch cat /app/broch-setup-token
 
 A wrong master key: from Broch 2.2.0, a `BROCH_MASTER_KEY` that does not match the database (for example a new `.env` on an existing database) leaves everything stored as it is and shows only a message saying so. See [A wrong master key](../with-postgres/README.md#a-wrong-master-key), which applies here unchanged; this variant's backup is under [Persistence](#persistence).
 
-## Developer Access (optional)
+<a id="developer-access-optional"></a>
 
-Developer Access names endpoints under its own domain, such as `db.access.example.com`, which resolves to `127.200.0.1` on the developer's machine. To turn it on, set `BROCH_ACCESS_DOMAIN` in `.env` (it must differ from `BROCH_WILDCARD_HOSTNAME` and sit neither under it nor above it), create the record `*.access.example.com  A  127.200.0.1` yourself, and put a certificate for `*.access.example.com` in `./certs/access/`: `fullchain.pem` (the certificate, then its intermediates) and `privkey.pem`, with the key readable to group `10443` (`sudo chgrp 10443 certs/access/privkey.pem && sudo chmod 0640 certs/access/privkey.pem`). Broch reads them from there, rechecks them while used (renew them in place, without a restart), and never stores them. Broch reads the Access domain only from `.env`, never from the app: to move it, put the new name's certificate in `./certs/access/` first, then change `BROCH_ACCESS_DOMAIN` and run `docker compose up -d`. Broch does not start with an Access domain it refuses, and Share stops with it: if it does not come back, read `docker compose logs broch`.
+## Access (optional)
+
+Access names endpoints under its own domain, such as `db.access.example.com`, which resolves to `127.200.0.1` on the developer's machine. To turn it on, set `BROCH_ACCESS_DOMAIN` in `.env` (it must differ from `BROCH_WILDCARD_HOSTNAME` and sit neither under it nor above it), create the record `*.access.example.com  A  127.200.0.1` yourself, and put a certificate for `*.access.example.com` in `./certs/access/`: `fullchain.pem` (the certificate, then its intermediates) and `privkey.pem`, with the key readable to group `10443` (`sudo chgrp 10443 certs/access/privkey.pem && sudo chmod 0640 certs/access/privkey.pem`). Broch reads them from there, rechecks them while used (renew them in place, without a restart), and never stores them. Broch reads the Access domain only from `.env`, never from the app: to move it, put the new name's certificate in `./certs/access/` first, then change `BROCH_ACCESS_DOMAIN` and run `docker compose up -d`. Broch does not start with an Access domain it refuses, and Share stops with it: if it does not come back, read `docker compose logs broch`.
 
 ## Renewal
 
@@ -120,6 +122,8 @@ docker compose down                               # Stop, keep DB volume
 docker compose down -v                            # Stop, destroy the volumes (database, logs)
 ```
 
+**Upgrading:** as in [`../with-postgres/`](../with-postgres/README.md#upgrading), with this variant's backup ([Persistence](#persistence)). **There is no upgrade from Broch 1.x.** Broch 2.x does not start on a database a 1.x server created, and changes nothing in it: install 2.x on a new, empty database.
+
 **Restarts:** Caddy and Broch run in the `netns` service's network namespace. A crash or restart of Caddy or Broch needs nothing from you, and nor does a host reboot on Docker Engine 29 or later (it waits a few seconds for `netns` before starting them); restart either by name (`docker compose restart broch`). Don't restart `netns` on its own or run `docker compose restart` for the whole stack: Caddy and Broch would stay in the old namespace, and the site would be down until you run `docker compose up -d --force-recreate`. That command is also the repair if the site is ever down after a reboot.
 
 **Boot unit (optional, recommended):** even Docker Engine 29 waits only about 5 seconds for `netns`, so a slow host can miss that and leave the site down after a reboot. The boot unit [`broch-compose.service`](../broch-compose.service) runs the repair command each time Docker starts. It sits one directory above this one, so if you copied only this directory to the host, copy the unit file too and change the first command's path. The unit runs as root with none of your shell's environment, so it acts on this host's system Docker engine, whatever `DOCKER_HOST` or your `docker context` say, and reads the stack from this directory and `.env` alone. Use it only if the stack runs on that engine and needs no variable exported in your shell: otherwise it can start a second stack with empty volumes. To install it on a host with systemd, from this directory (the last command also re-creates the stack straight away, and waits for that to finish):
@@ -138,7 +142,7 @@ A start that fails is tried again five times, a minute apart, which can take ove
 Recovery-critical state is the Postgres data + `BROCH_MASTER_KEY`: the DataProtection keys stored in Postgres are encrypted under your master key, so a restored database is only readable together with the key from your `.env`. Back up:
 
 - **your `.env`** — holds `BROCH_MASTER_KEY` and `POSTGRES_PASSWORD` (and the rest of your configuration). Keep Broch's settings there, the master key above all: the backup script below saves the database and `.env` only, and both scripts check `.env`. A setting `docker-compose.yml` does not pass needs an override file or an edit to `docker-compose.yml`. Both are yours to keep: the scripts report an override file in use and never refuse merely because one is in use (the backup's check that Broch runs with `.env`'s key and version still applies), but the backup holds neither, so keep a copy of your override file and of an edited `docker-compose.yml` with it.
-- **the database** — your broch state (users, tunnels, licenses, …), as a `pg_dump`
+- **the database** — your broch state (users, Share and Access settings, licenses, …), as a `pg_dump`
 - **`./certs/`** — your cert + key pair (re-issuable from your CA, but a copy speeds recovery)
 
 Broch's log files, when you turn the log file on in the admin app, go in the `<project>_logs` volume (or the host directory `BROCH_LOG_VOLUME` names, see [`.env.example`](.env.example)), up to about 8 GB. Recovery doesn't need them.
@@ -208,4 +212,4 @@ docker compose up -d
 
 If your DNS is on Cloudflare, Azure DNS or Route 53, switch to [`../with-postgres/`](../with-postgres/) — its broch-caddy image issues and renews the wildcard in-stack, no cron jobs to maintain. Another [caddy-dns](https://github.com/caddy-dns) provider works there too, with a custom build from its `Caddy.Dockerfile`.
 
-If you also want managed Postgres, the VM appliances ([`../../bicep/azure-vm/`](../../bicep/azure-vm/), [`../../cloudformation/aws-vm/`](../../cloudformation/aws-vm/)) provision it.
+If you also want managed Postgres, the VM templates ([`../../bicep/azure-vm/`](../../bicep/azure-vm/), [`../../cloudformation/aws-vm/`](../../cloudformation/aws-vm/)) provision it.

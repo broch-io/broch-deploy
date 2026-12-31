@@ -96,6 +96,9 @@ write_files:
       # Developer Access domain, <accessSubdomain>.<dnsZone> (required). The compose hands it
       # to broch (API__ACCESSDOMAINNAME) and to Caddy, which issues *.<domain> with the DNS credential.
       BROCH_ACCESS_DOMAIN='__ACCESS_DOMAIN__'
+      # The kind of install (compose maps it to API__DEPLOYMENTKIND): it only picks the steps
+      # Configuration > Access shows when an Access check fails. A fixed value, so it is bare.
+      BROCH_DEPLOYMENT=azure-vm
       # Seed for broch's public-IP setting (compose maps it to API__PUBLICIP). This is the Static
       # public IP this template allocated -- broch serves it to caddy-dynamicdns for the apex+wildcard
       # A records (so auto-DNS points at the IP we KNOW, not one caddy discovers, and broch asks no

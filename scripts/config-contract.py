@@ -133,7 +133,7 @@ class Rules:
         "required": set(), "minUtf8Bytes": {"minBytes"}, "base64MinBytes": {"minBytes"},
         "enum": {"type", "clrType", "allowedValues", "unsetValues"}, "positiveTimeSpan": set(),
         "binds": {"type", "clrType", "allowedValues", "unsetValues", "min", "max"}, "distinct": set(),
-        "entraV2Authority": set(), "subdomain": set(), "accessDomain": set(),
+        "entraV2Authority": set(), "subdomain": set(), "accessDomain": set(), "hostname": set(), "providedName": set(),
     }
     OPS = {"anySet": {"op", "keys", "layer"}, "blank": {"op", "keys", "layer"}, "in": {"op", "keys", "layer", "values"}}
     VALUES = {"blank": {"absent", "empty", "whitespace"}, "layer": {"environment", "effective"},
@@ -309,6 +309,19 @@ class Rules:
                     ("subdomain under internal", "share.corp.internal", True),  # public-surface-allow
                     ("single label", "localhost", True), ("other single label", "intranet", True),
                     ("special-use", "qa.localhost", True)]
+        elif check == "hostname":
+            # A hostname, or a hostname, one colon and a port: no spaces, scheme, path or empty label,
+            # DNS's lengths, and an all-digit last label only in an IP address.
+            longest = ".".join(["k" * 63] * 3 + ["k" * 61])  # 253 characters
+            out += [("hostname", "share.example.com", True), ("hostname with a port", "share.example.com:8443", True),
+                    ("the highest port", "share.example.com:65535", True), ("IP address", "192.0.2.10", True),
+                    ("at the maximum", longest, True), ("one over the maximum", longest + "k", False),
+                    ("a label of 64", "k" * 64 + ".example.com", False),
+                    ("port 0", "share.example.com:0", False), ("port over the range", "share.example.com:65536", False),
+                    ("port not a number", "share.example.com:https", False), ("two colons", "share.example.com:1:2", False),
+                    ("scheme", "https://share.example.com", False), ("path", "share.example.com/broch", False),
+                    ("inner space", "share example.com", False), ("empty label", "share..example.com", False),
+                    ("leading dot", ".share.example.com", False), ("numeric last label", "share.example.123", False)]
         elif check == "positiveTimeSpan":
             out += [("zero", "00:00:00", False), ("negative", "-00:00:01", False), ("positive", "00:00:01", True),
                     ("whole days", "2", True), ("not a duration", "fifteen minutes", False)]
@@ -361,6 +374,30 @@ class Rules:
                 ("not ASCII", "accès.example.com", False), ("label with a leading hyphen", "-access.example.com", False),
                 ("one over the maximum", "k" + longest, False)]
 
+    @staticmethod
+    def provided_names(own: str) -> list[tuple[str, Config, bool]]:
+        """Hostname, Access domain and public address together, each with whether the `providedName` check
+        accepts them: a hostname under on-broch.io is exactly share.<label>.on-broch.io, with that label's
+        Access domain or none, and an IPv4 address; any other hostname (`own`) has no Access domain there."""
+        zone = "on-broch.io"
+        host, access, ip = f"share.acme.{zone}", f"access.acme.{zone}", "203.0.113.10"
+
+        def config(h: str, a: str | None = access, i: str | None = ip) -> Config:
+            return {k: v for k, v in (("host", h), ("access", a), ("ip", i)) if v is not None}
+        # The hostname alone is what a template that supplies the other two itself can send.
+        return [("own hostname", config(own, None, None), True),
+                ("name under on-broch.io with no address", config(host, None, None), False),
+                ("name with its Access domain", config(host), True), ("name with no Access domain", config(host, ""), True),
+                ("empty address", config(host, i=""), False), ("address not an IP", config(host, i="broch-host"), False),
+                ("IPv6 address", config(host, i="2001:db8::10"), False), ("short address", config(host, i="203.113"), False),
+                ("another label's Access domain", config(host, f"access.other.{zone}"), False),
+                ("an Access domain elsewhere", config(host, "access.example.com"), False),
+                ("the zone itself", config(zone, ""), False), ("no share label", config(f"acme.{zone}", ""), False),
+                ("two labels", config(f"share.a.b.{zone}", ""), False), ("upper case", config(host.upper()), False),
+                ("trailing dot", config(host + "."), False), ("port", config(host + ":8443"), False),
+                ("own hostname, Access domain under on-broch.io", config(own), False),
+                ("a zone that only ends alike", config(f"share.my-{zone}", f"access.my-{zone}"), True)]
+
     def first_present(self, rule: dict, config: Config) -> str | None:
         """The value a rule checks: its first key present at all (aliases), even empty."""
         return next((config[k] for k in rule["keys"] if k in config), None)
@@ -398,6 +435,14 @@ class Rules:
                     for label, domain, valid in self.access_domains(host):
                         case = Case(f"{rid} [{base_name}] {keys[1]}={label}", {**base, keys[0]: host, keys[1]: domain},
                                     rid, keys[1])
+                        (case.expect_not if valid else case.expect).add(rid)
+                        yield case
+                    continue
+                if rule["check"] == "providedName":
+                    host = base.get(keys[0]) or self.valid_value(keys[0])
+                    for label, values, valid in self.provided_names(host):
+                        sent = {key: values[name] for key, name in zip(keys, ("host", "access", "ip")) if name in values}
+                        case = Case(f"{rid} [{base_name}] {label}", {**base, **sent}, rid, keys[0])
                         (case.expect_not if valid else case.expect).add(rid)
                         yield case
                     continue
@@ -534,6 +579,11 @@ def is_deploy_time(v) -> bool:
     if isinstance(v, list):
         return any(is_deploy_time(x) for x in v)
     return False
+
+
+def is_whole_deploy_time(v) -> bool:
+    """True for one deploy-time value and nothing else: no text around it, and no second one."""
+    return isinstance(v, str) and re.fullmatch(re.escape(DEPLOY_TIME) + r"[^{}]+\}\}", v) is not None
 
 
 def import_variant_generator():
@@ -1041,8 +1091,9 @@ class Arm:
             return node[1]
         if kind == "get":
             base, key = self.eval(node[1]), self.eval(node[2])
-            if is_deploy_time(base):
-                return Unresolved(f"{base}.{key}")
+            # A list or an object that holds a deploy-time value is itself known: only a string is not.
+            if isinstance(base, str) and is_deploy_time(base):
+                return Unresolved(f"{base.removesuffix('}}')}.{key}}}}}")
             if isinstance(base, dict):
                 if key not in base:
                     raise RuntimeError(f"ARM expression: no property {key!r} (have {sorted(base)})")
@@ -1217,6 +1268,11 @@ class Arm:
             return json.dumps(v, separators=(",", ":"))
         return str(v)
 
+    def fn_int(self, v):
+        if self._unresolved(v):
+            raise RuntimeError("ARM expression: int() of a deploy-time value")
+        return int(v)
+
     def fn_base64(self, s):
         return base64.b64encode(str(s).encode()).decode()
 
@@ -1224,6 +1280,8 @@ class Arm:
         return sep.join(self.fn_string(v) for v in values)
 
     def fn_split(self, s, sep):
+        if is_deploy_time(s):
+            raise RuntimeError("ARM expression: split() of a deploy-time value")
         return str(s).split(sep)
 
     def fn_last(self, v):
@@ -1583,11 +1641,27 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
         # A blank input composes no hostname: the template refuses it, and Broch must judge it blank
         # too, not as the bare prefix ("broch."), which it would accept.
         return prefixes.get(key, "") + value if value.strip() else value
+
+    # A key whose value only the deploy knows (a VM's public address), with a stand-in Broch judges.
+    deploy_time = spec.get("deploy_time", {})
+    for key, decl in deploy_time.items():
+        if key not in spec.get("fixed", []) or not str(decl.get("why", "")).strip() or not str(decl.get("value", "")).strip():
+            raise SystemExit(f"{path}: deploy_time.{key} must be a fixed key, with a value and a non-empty why")
+
+    def environment(config: Config) -> Config | None:
+        env = target.environment(config)
+        for key, decl in deploy_time.items() if env is not None else ():
+            name = next((k for k in env if k.lower() == env_name(key).lower()), None)
+            if name is None or not is_whole_deploy_time(env[name]):
+                raise RuntimeError(f"{path}: {key} is declared deploy_time, so the template must send one deploy-time value "
+                                   f"alone, not {env.get(name or '')!r}")
+            env = {**env, name: decl["value"]}
+        return env
     generated = {n.lower() for n in spec["generated"]} | {n.lower() for n in spec["secret_inputs"]}
     all_cases = list(rules.cases())
 
     # The template's fixed values (keys it hard-codes), from one rendered valid case.
-    fixed_env = next((env for env in (target.environment({k: v for k, v in c.config.items() if k in inputs})
+    fixed_env = next((env for env in (environment({k: v for k, v in c.config.items() if k in inputs})
                                       for c in all_cases if c.name.endswith(": valid")) if env is not None), None)
     if fixed_env is None:
         raise RuntimeError(f"{path}: no valid base case renders")
@@ -1632,7 +1706,7 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
     def judge(case: Case) -> tuple[Case, Config | None, list[str], str]:
         boot = ""
         try:
-            rendered = target.environment(case.config)
+            rendered = environment(case.config)
         except BootRefused as e:
             rendered, boot = None, str(e)
         if rendered is not None:
@@ -1717,6 +1791,7 @@ def check_target(path: str, spec: dict, values: Config, rules: Rules, oracle: Or
         if not any(k in inputs for k in rule["keys"]):
             continue
         # A distinct or accessDomain rule compares two keys: the template must be able to send both.
+        # (A providedName rule has cases that set the hostname alone, so it is not excused.)
         if rule["check"] in ("distinct", "accessDomain") and not all(k in inputs or fixed.get(k) for k in rule["keys"]):
             continue
         possible = all(

@@ -8,8 +8,8 @@
 #
 # DNS-01 is required because HTTP-01 can't issue wildcard certs. If your
 # DNS isn't on Cloudflare, switch the `tls { dns ... }` block in tls.caddy
-# (imported below). The broch-caddy image already has the Azure DNS and Route 53
-# modules, so no rebuild is needed.
+# (imported below through site-tls.caddy). The broch-caddy image already has the
+# Azure DNS and Route 53 modules, so no rebuild is needed.
 
 {
 	email {env.CADDY_ACME_EMAIL}
@@ -33,15 +33,13 @@
 }
 
 # Apex (the API endpoint the CLI/customers talk to) AND the per-tunnel wildcard
-# subdomains share ONE site block on purpose: listing both names together makes
-# Caddy issue a SINGLE certificate covering both as SANs via ONE ACME order.
-# Separate blocks would each get their own cert -> two concurrent DNS-01 orders
-# racing on the same _acme-challenge.<host> TXT record. With providers whose TXT
-# upsert REPLACES rather than appends (e.g. Route 53), the two orders clobber each
-# other's challenge value and wildcard issuance fails intermittently. One block,
-# one cert, one order = no race. Broch routes by Host, so one proxy serves both.
+# subdomains share ONE site block: Broch routes by Host, so one proxy serves both.
+# Caddy still gets a certificate for each name, in an order of its own, and both
+# orders use the same _acme-challenge.<host> TXT record.
 {env.BROCH_WILDCARD_HOSTNAME}, *.{env.BROCH_WILDCARD_HOSTNAME} {
-	import /etc/caddy/tls.caddy
+	# Written by the caddy service at start: tls.caddy, or Broch's own DNS for a hostname under
+	# on-broch.io; see docker-compose.yml.
+	import /etc/caddy/site-tls.caddy
 
 	# Forward absolutely everything to broch. The server handles its own
 	# routing — REST API, WebSocket tunnel upgrades, healthchecks, etc.
@@ -62,8 +60,8 @@
 	}
 }
 
-# Developer Access: a *.<BROCH_ACCESS_DOMAIN> site block that only gets its certificate issued
-# (through tls.caddy's DNS-01 credential) and serves nothing. The caddy service writes this file
+# Access: a *.<BROCH_ACCESS_DOMAIN> site block that only gets its certificate issued
+# (through the same site-tls.caddy) and serves nothing. The caddy service writes this file
 # at start, empty when BROCH_ACCESS_DOMAIN is; see docker-compose.yml. Its own block, so its ACME
 # order uses its own _acme-challenge name and never races the one above.
 import /etc/caddy/access.caddy

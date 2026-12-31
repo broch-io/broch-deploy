@@ -13,7 +13,7 @@ Description: >-
 # database connection verifies against) are base64-embedded by build.sh — this
 # committed template carries __*_B64__ placeholders for all of them (DnsProvider
 # picks the tls fragment at boot). Certificates are managed only: Caddy issues the
-# Share certificate and, with Developer Access, the *.<Access domain> certificate,
+# Share certificate and, with Access, the *.<Access domain> certificate,
 # both by DNS-01 with the one DNS credential. Deploy the built output
 # (dist/template.yaml), never this file directly. See README.md.
 
@@ -30,7 +30,7 @@ Metadata:
         Parameters: [CloudflareApiToken]
       - Label: { default: "DNS zone - advanced" }
         Parameters: [DnsZoneName]
-      - Label: { default: "Developer Access - required" }
+      - Label: { default: "Access - required" }
         Parameters: [AccessSubdomain]
       - Label: { default: "Database - choose one mode" }
         Parameters: [DatabaseMode]
@@ -38,7 +38,7 @@ Metadata:
         Parameters: [DbSubnetIds, DbInstanceClass, DbAllocatedStorage]
       - Label: { default: "Existing database - only for ExistingDatabase mode" }
         Parameters: [DatabaseConnectionString]
-      - Label: { default: "Existing PostgreSQL server - only for ExistingServer mode" }
+      - Label: { default: "Existing PostgreSQL server - only for ExistingServer mode (deprecated)" }
         Parameters: [DbServerHost, DbServerPort, DbAdminUsername, DbAdminPassword, DbServerSecurityGroupId, DbSslMode]
       - Label: { default: "Data volume - required in every database mode" }
         Parameters: [DataVolumeAz, DataVolumeSnapshotId]
@@ -60,7 +60,7 @@ Metadata:
       HostedZoneId: { default: "Route 53 hosted zone ID" }
       DnsZoneName: { default: "DNS zone, if not the domain above (advanced; usually blank)" }
       CloudflareApiToken: { default: "Cloudflare API token" }
-      AccessSubdomain: { default: "Developer Access subdomain (required; fixed at install)" }
+      AccessSubdomain: { default: "Access subdomain (required; fixed at install)" }
       DatabaseMode: { default: "Where should PostgreSQL run?" }
       DbSubnetIds: { default: "RDS subnets in two or more Availability Zones" }
       DbInstanceClass: { default: "RDS instance size" }
@@ -127,9 +127,11 @@ Parameters:
     # MaxLength with ShareSubdomain's: 125 + "." + 63 keeps the host <ShareSubdomain>.<DnsZone> within
     # 189 characters, the cap Broch applies to the Access domain (253 less a 63-character name and its
     # dot), so every share name under it is a DNS name. Rules cannot measure the joined name.
+    # The second lookahead refuses on-broch.io and every name under it, in any case: Broch provides
+    # those names, and this template does not support them.
     MaxLength: 125
-    AllowedPattern: "^(?!.*\\.[0-9]+$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$"
-    ConstraintDescription: must be a valid domain name of at most 125 characters whose last label is not all digits, e.g. example.com.
+    AllowedPattern: "^(?!.*\\.[0-9]+$)(?!(.*\\.)?[oO][nN]-[bB][rR][oO][cC][hH]\\.[iI][oO]$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$"
+    ConstraintDescription: must be a valid domain name of at most 125 characters whose last label is not all digits, e.g. example.com. A name under on-broch.io is not supported here.
   ShareSubdomain:
     Type: String
     Default: broch
@@ -163,7 +165,7 @@ Parameters:
     Type: String
     Default: ""
     Description: Required when DNS provider is Route 53. In the Route 53 console, open the hosted zone for your domain and copy its hosted zone ID. The zone must hold both the Broch host and the Access names (<AccessSubdomain>.<DnsZone>). Leave blank for other providers.
-  # ── Developer Access (required at install) ──────────────────────────────────
+  # ── Access (required at install) ────────────────────────────────────────────
   # The Access domain is COMPOSED like the share host (<AccessSubdomain>.<DnsZone>), so it is in the
   # base zone. Caddy issues its *.<Access domain> certificate by DNS-01 with the same credential, so
   # that credential must control the base zone: a delegated Share-only zone (DnsZoneName, or a
@@ -178,16 +180,20 @@ Parameters:
     Type: String
     Default: "access"
     Description: >-
-      Required. Developer Access names endpoints under <subdomain>.<your domain>, for example access
+      Required. Access names endpoints under <subdomain>.<your domain>, for example access
       gives db.access.example.com. It is chosen at install and cannot be changed afterwards from the
       app, so choose it now. It must differ from the Broch subdomain and sit neither under nor above it.
       The record *.access.example.com A 127.200.0.1 is created by this stack when DnsProvider is Route53
       and DnsAutoRecords is Auto; otherwise create it yourself (the AccessDnsHint output names it). It
       resolves to each developer's own machine, never to this instance. The stack issues the
       *.access.example.com certificate with your DNS provider, so the DNS credential must manage the
-      domain above (not only a delegated Broch zone).
+      domain above (not only a delegated Broch zone). Give each stack in one DNS zone its own Access
+      subdomain: with automatic Route 53 records, a second stack with the same one fails to create;
+      otherwise the two stacks share the record and the certificate name.
+    # MaxLength: with DnsZone's, it keeps the Access domain within Broch's 189 characters (see DnsZone).
+    MaxLength: 63
     AllowedPattern: "^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
-    ConstraintDescription: must be a DNS subdomain using letters, digits, dots, and hyphens only (required, never blank).
+    ConstraintDescription: must be a DNS subdomain of at most 63 characters using letters, digits, dots, and hyphens only (required, never blank).
   AcmeEmail:
     Type: String
     Description: Required. Contact email for the Let's Encrypt account that issues and renews your certificates.
@@ -224,8 +230,10 @@ Parameters:
     Description: >-
       NewServer (default) creates a private Amazon RDS database with managed backups.
       ExistingDatabase connects with a connection string you provide. ExistingServer
-      creates a Broch database on a PostgreSQL server you already run. Local runs
-      PostgreSQL on this EC2 instance; you must manage backups with EBS snapshots.
+      creates a Broch database on a PostgreSQL server you already run; it is deprecated
+      in Broch 2.2.0 and will be removed in 3.0, so use ExistingDatabase for a new
+      stack. Local runs PostgreSQL on this EC2 instance; you must manage backups with
+      EBS snapshots.
   # ── Data volume (every database mode), and Local (on-box Postgres) mode ───────
   # Every stack has a dedicated EBS gp3 volume mounted at the Docker named-volumes path
   # (/var/lib/docker/volumes) BEFORE Docker installs, so the named volumes live on it: Caddy's
@@ -419,14 +427,16 @@ Parameters:
   # ── Image (advanced) ────────────────────────────────────────────────────────
   BrochVersion:
     Type: String
-    Default: "2.1.3"
+    Default: "2.2.0"
     # A Docker tag: spliced into a sed replacement in set-version.sh, so no | or spaces.
     AllowedPattern: "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     ConstraintDescription: must be a Docker image tag (letters, digits, _ . -), e.g. 2.1.0 or latest.
     Description: >-
       Leave the pinned default for a new deployment. When redeploying with an
       existing database, enter the version that database currently runs; a newer
-      version can migrate it. To upgrade later, update this stack with a newer tag.
+      version can migrate it. To upgrade later, update this stack with a newer tag of
+      the same major version. Another major version is not applied in place, and there
+      is no upgrade from 1.x.
   BrochImage:
     Type: String
     Default: ghcr.io/broch-io/broch
@@ -497,7 +507,7 @@ Rules:
                 - !Ref DbSubnetIds
                 - ""
         AssertDescription: DbSubnetIds (two or more subnets in different AZs) is required when DatabaseMode=NewServer.
-  # Developer Access must not share names with Broch's own host. Rules have no suffix test, so the
+  # Access must not share names with Broch's own host. Rules have no suffix test, so the
   # under/above cases (and a difference only in letter case) are refused by render-secrets.sh at boot.
   AccessSubdomainNeedsSeparateShareHost:
     Assertions:
@@ -1277,7 +1287,7 @@ Resources:
       TTL: "60"
       ResourceRecords: [!If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]]
 
-  # Developer Access's record: *.<AccessSubdomain>.<DnsZone> A 127.200.0.1, the loopback address the
+  # Access's record: *.<AccessSubdomain>.<DnsZone> A 127.200.0.1, the loopback address the
   # broch CLI listens on at each developer's machine, so it never points at this instance. Written
   # only where the stack writes DNS (Route 53, DnsAutoRecords=Auto) into HostedZoneId, which must be the
   # base zone holding the Access name (a Share-only zone makes Route 53 refuse the record and the stack
@@ -1335,7 +1345,7 @@ Resources:
               mode: "000644"
               owner: root
               group: root
-            # The managed Caddyfile (ACME DNS-01, imports tls.caddy), byte-identical in the
+            # The managed Caddyfile (ACME DNS-01, through tls.caddy), byte-identical in the
             # with-postgres and with-postgres-external dirs; build.sh embeds the latter's.
             /opt/broch/Caddyfile:
               content: "__CADDYFILE_B64__"
@@ -1419,7 +1429,10 @@ Resources:
             # broch.service runs it before EVERY start (ExecStartPre), so a hand edit of .env is undone
             # on the next start. It refuses (fails the start, closed) when .env already names a NEWER
             # release than stack-version: broch has migrated the database for that release, and
-            # starting the older one against it is the one outcome worse than not starting.
+            # starting the older one against it is the one outcome worse than not starting. A new major
+            # version never gets here from an in-place stack update: on-version-change.sh refuses it
+            # first. A stack update that replaces the instance has no such check: the new instance
+            # boots the stack's version.
             /opt/broch/set-version.sh:
               mode: "000700"
               owner: root
@@ -1445,7 +1458,9 @@ Resources:
             #    retried (exit 1 = cfn-hup retries on its next poll, without recording the change);
             #  - wait for the stack to settle, then apply the stack's CURRENT BrochVersion only: after a
             #    rollback or a newer update the metadata changes again and arrives here as its own run;
-            #  - refuse a downgrade between release numbers, leaving /opt/broch/version-mismatch;
+            #  - refuse, leaving /opt/broch/version-mismatch, a downgrade between release numbers and a
+            #    move to another major version, which has upgrade steps of its own (2.x has none from
+            #    1.x: it does not start on a database a 1.x server created);
             #  - pull the new image BEFORE touching the running container, so a bad tag leaves the old
             #    version running;
             #  - recreate only the broch container (Caddy keeps serving).
@@ -1467,7 +1482,7 @@ Resources:
                 run=""
                 if [ -n "$cid" ]; then run=$(docker inspect -f '{{.Config.Image}}' "$cid" 2>/dev/null | sed 's/.*://'); fi
                 recorded=$(cat /opt/broch/stack-version 2>/dev/null || true)
-                if [ "$run" = "$want" ] && [ "$recorded" = "$want" ]; then exit 0; fi
+                if [ "$run" = "$want" ] && [ "$recorded" = "$want" ]; then rm -f /opt/broch/version-mismatch; exit 0; fi
                 if [ -s /opt/broch/boot-fatal ]; then log "first boot failed; not applying BrochVersion=$want"; exit 0; fi
                 out=ERR
                 st=ERR
@@ -1482,9 +1497,14 @@ Resources:
                 if [ "$param" != "$want" ]; then log "the stack's BrochVersion is now $param ($st), not $want; that change arrives as its own run"; exit 0; fi
                 cur=$run
                 if [ -z "$cur" ]; then cur=$recorded; fi
-                semver='^[0-9]+\.[0-9]+\.[0-9]+$'
-                if [ "$cur" != "$want" ] && echo "$cur" | grep -Eq "$semver" && echo "$want" | grep -Eq "$semver" && [ "$(printf '%s\n%s\n' "$cur" "$want" | sort -V | head -n1)" = "$want" ]; then
+                both() { echo "$cur" | grep -Eq "$1" && echo "$want" | grep -Eq "$1"; }
+                msg=""
+                if [ "$cur" != "$want" ] && both '^[0-9]+\.[0-9]+\.[0-9]+$' && [ "$(printf '%s\n%s\n' "$cur" "$want" | sort -V | head -n1)" = "$want" ]; then
                   msg="REFUSED downgrade $cur -> $want: the database is already migrated for $cur. Still running $cur; set the stack's BrochVersion back to $cur."
+                elif both '^[0-9]+\.' && [ "$(echo "$cur" | cut -d. -f1)" != "$(echo "$want" | cut -d. -f1)" ]; then
+                  msg="REFUSED $cur -> $want: a new major version is not applied in place. Still running $cur; set the stack's BrochVersion back to $cur and follow the upgrade steps in the release notes of the new version."
+                fi
+                if [ -n "$msg" ]; then
                   printf '%s\n' "$msg" > /opt/broch/version-mismatch
                   log "$msg"
                   exit 0
@@ -1600,9 +1620,10 @@ Resources:
                     # the parent script going. Mirrors the azure-vm cloud-init "never block the deploy".
                     (
                       if [ "${DnsAutoRecords}" = "Auto" ] && [ "${DnsProvider}" != "Route53" ]; then
-                        zone='${DnsZone}'
-                        sub='${ShareSubdomain}'
-                        zone_name='${DnsZoneName}'
+                        # In lower case, like the Access check below: the shell compares the names as written.
+                        zone="$(printf '%s' '${DnsZone}' | tr 'A-Z' 'a-z')"
+                        sub="$(printf '%s' '${ShareSubdomain}' | tr 'A-Z' 'a-z')"
+                        zone_name="$(printf '%s' '${DnsZoneName}' | tr 'A-Z' 'a-z')"
                         # The public host tls.caddy serves / the URLs use, composed from DnsZone + share subdomain
                         # (never empty: its AllowedPattern refuses a blank ShareSubdomain).
                         host="$sub.$zone"
@@ -1642,7 +1663,7 @@ Resources:
                     # wait checks so the stack signals FAILURE at once instead of timing out ~10 minutes later.
                     fatal() { echo "FATAL: $*" >&2; printf '%s\n' "$*" >> /opt/broch/boot-fatal; exit 1; }
 
-                    # Developer Access (BROCH_ACCESS_DOMAIN in UserData's .env). The Rules refuse an equal
+                    # Access (BROCH_ACCESS_DOMAIN in UserData's .env). The Rules refuse an equal
                     # subdomain; one under or above the share subdomain (compared in lower case) would share
                     # names with Broch's own host, so it stops the boot here.
                     a="$(printf '%s' '${AccessSubdomain}' | tr 'A-Z' 'a-z')"
@@ -1684,7 +1705,7 @@ Resources:
                         fi
                       fi
                     fi
-                    # End Developer Access authority validation.
+                    # End Access authority validation.
 
                     # put KEY SECRET: append a secret to .env single-quoted, which docker compose takes literally
                     # (a '#', space, ';' or '$' in a password survives). A single quote, a line break or a trailing
@@ -1713,7 +1734,7 @@ Resources:
                     # sign with other roots, so verification against it can never succeed there -- fail now
                     # with the fix rather than after a connect timeout.
                     require_rds_ca() {
-                      [ "${AWS::Partition}" = "aws" ] || fatal "the bundled Amazon RDS CA bundle covers the commercial aws partition only (this stack is in ${AWS::Partition}), so RDS server verification cannot succeed here. NewServer is not supported in this partition; for ExistingServer set DbSslMode=VerifyFullSystemCa (public-CA server) or DbSslMode=Require (encrypt only)."
+                      [ "${AWS::Partition}" = "aws" ] || fatal "the bundled Amazon RDS CA bundle covers the commercial aws partition only (this stack is in ${AWS::Partition}), so RDS server verification cannot succeed here. NewServer is not supported in this partition; use ExistingDatabase for a new stack. On an existing ExistingServer stack set DbSslMode=VerifyFullSystemCa (public-CA server) or DbSslMode=Require (encrypt only)."
                       [ -s "$host_ca" ] || fatal "RDS CA bundle $host_ca missing or empty -- cannot verify the database server"
                     }
 
@@ -1928,9 +1949,11 @@ Resources:
                     BROCH_IMAGE=${BrochImage}
                     BROCH_LOG_VOLUME=/var/log/broch
                     BROCH_WILDCARD_HOSTNAME='${WildcardHostname}'
-                    # Developer Access domain (required): compose fans it out to Caddy, access-cert and
+                    # Access domain (required): compose fans it out to Caddy, access-cert and
                     # broch; Caddy issues its certificate and access-cert copies it for broch.
                     BROCH_ACCESS_DOMAIN='${AccessDomain}'
+                    # The kind of install: it only picks the steps Configuration > Access shows.
+                    BROCH_DEPLOYMENT=aws-vm
                     # Seed for broch's public-IP setting (compose maps it to API__PUBLICIP): this stack's
                     # Elastic IP, known here, so broch serves it to caddy-dynamicdns for the apex+wildcard
                     # A records (auto-DNS points at the IP we KNOW, not one caddy discovers, and broch
@@ -2121,7 +2144,7 @@ Resources:
               # The ONE public hostname, composed from the zone + share subdomain (never the apex).
               # Fanned out to Caddy + broch via BROCH_WILDCARD_HOSTNAME in .env.
               WildcardHostname: !Sub "${ShareSubdomain}.${DnsZone}"
-              # Developer Access domain, composed the same way (in the same zone).
+              # Access domain, composed the same way (in the same zone).
               AccessDomain: !Sub "${AccessSubdomain}.${DnsZone}"
 
 Outputs:
@@ -2146,14 +2169,14 @@ Outputs:
       - "Create A records: ${ShareSubdomain}.${DnsZone} and *.${ShareSubdomain}.${DnsZone} -> ${Addr} (DNS-only / grey-cloud on Cloudflare)"
       - Addr: !If [CreateElasticIp, !Ref ElasticIp, !Ref ElasticIpAddress]
   AccessDnsHint:
-    Description: Developer Access's loopback record, saying whether this stack created it or what to create (it never points at this instance).
+    Description: Access's loopback record, saying whether this stack created it or what to create (it never points at this instance).
     Value: !If
       - IsRoute53AutoRecords
-      - !Sub "Developer Access: this stack created *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 in your Route 53 hosted zone. It resolves to each developer's own machine; there is nothing to create."
-      - !Sub "Developer Access: create *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer's own machine; the stack does not create it when DNS is Cloudflare or DnsAutoRecords is Manual."
+      - !Sub "Access: this stack created *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 in your Route 53 hosted zone. It resolves to each developer's own machine; there is nothing to create."
+      - !Sub "Access: create *.${AccessSubdomain}.${DnsZone} A 127.200.0.1 (DNS-only / grey-cloud on Cloudflare). It resolves to each developer's own machine; the stack does not create it when DNS is Cloudflare or DnsAutoRecords is Manual."
   Readiness:
-    Description: Expected first-boot behavior -- the appliance is warming up, not broken, until this completes.
-    Value: !Sub "First boot takes ~3-10 minutes: instance provisioning, container pulls, DNS propagation, and Let's Encrypt TLS issuance. https://${ShareSubdomain}.${DnsZone} will not load until this finishes -- this is expected, not a failed deploy. It is ready when https://${ShareSubdomain}.${DnsZone} opens. A message that the master key does not match the database means the key is wrong."
+    Description: Expected first-boot behavior -- Broch is still starting, not broken, until this completes.
+    Value: !Sub "First boot takes ~3-10 minutes: instance provisioning, container pulls, DNS propagation, and Let's Encrypt TLS issuance. https://${ShareSubdomain}.${DnsZone} will not load until this finishes -- this is expected, not a failed deploy. It is ready when https://${ShareSubdomain}.${DnsZone} opens. From Broch 2.2.0, a message that the master key does not match the database means the key is wrong."
   MasterKeySecretArn:
     Description: The Secrets Manager secret holding BROCH_MASTER_KEY (generated by the stack unless you supplied one). Save a copy outside this stack (MasterKeyBackupCommand prints it); a new stack that reuses this database needs the same value as BrochMasterKey.
     Value: !Ref MasterKeySecret

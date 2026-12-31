@@ -34,6 +34,8 @@ on:
     paths:
       - 'docker-compose/**'
       - 'scripts/compose-reboot-test.py'
+      - 'scripts/build-installer.py'
+      - 'scripts/installer-smoke.py'
       - '.github/workflows/boot-test.yml'
   schedule:
     - cron: '17 6 * * 1'   # Mondays 06:17 UTC — catch :latest image drift
@@ -275,6 +277,26 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v
+
+  # The Compose installer on each system it supports, from the release bundle to a running stack: the
+  # script boots a clean systemd host with no Docker (in a privileged container) and answers the
+  # questions through a terminal. No certificate is issued, as in the boot job.
+  installer:
+    name: installer (${{ matrix.system }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Broch on a clean host with the installer
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: python3 scripts/installer-smoke.py "$SYSTEM"
 
   # Drift guard: the Caddy DNS-01 per-provider tls fragment + propagation tuning
   # (resolvers / propagation_timeout / per-provider propagation_delay) and the provider env-key set
