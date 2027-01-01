@@ -38,6 +38,10 @@ deployment or use are deliberately omitted.
 - **Clearer errors and setup.** A taken `on-broch.io` name now tells you how to recover it, and an unusable `API__WILDCARDHOSTNAME` is refused at start instead of leaving nobody able to sign in.
 - **Signing out works when the logout rate limit refuses the request.** When two sign-ins overlap in one browser, the later one completes.
 
+### Deprecated
+
+- The AWS template's `ExistingServer` database mode, to be removed in 3.0. For a new stack on your own PostgreSQL server, use `ExistingDatabase`. Existing stacks keep working; do not change their `DatabaseMode`.
+
 ### Removed in 2.x
 
 Earlier 2.x releases removed these, and their notes did not say so:
